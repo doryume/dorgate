@@ -2,160 +2,231 @@
 
 # 🌑 Dorgate
 
-### A simple terminal panel for running multiple Psiphon locations on one Linux server
+### One Linux server. Many Psiphon exits. One simple panel.
 
-**English** · [فارسی](README.fa.md)
+**Run a separate Psiphon tunnel for every country — at the same time — and control them all from a single terminal menu or a tiny JSON API.**
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-1.0.0-2ea043?style=flat-square)](CHANGELOG.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#-step-1--get-a-server)
-[![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(no%20pip%20deps)-ffd343?style=flat-square)](#)
-[![Locations](https://img.shields.io/badge/locations-AUTO%20%2B%2028%20countries-8957e5?style=flat-square)](#-locations--ports)
+[![Version](https://img.shields.io/badge/version-1.0.0-2ea043?style=for-the-badge)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
+[![Platform](https://img.shields.io/badge/Linux-systemd-e95420?style=for-the-badge&logo=linux&logoColor=white)](#-quick-start)
+[![Python](https://img.shields.io/badge/python-3.8+-ffd343?style=for-the-badge&logo=python&logoColor=black)](#-requirements)
+[![Locations](https://img.shields.io/badge/locations-AUTO_+_28_countries-8957e5?style=for-the-badge)](#-locations--ports)
+[![Stars](https://img.shields.io/github/stars/doryume/dorgate?style=for-the-badge&color=f2cc60)](https://github.com/doryume/dorgate/stargazers)
 
-</div>
+**English** · [فارسی](README.fa.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
----
-
-## 💡 What is Dorgate?
-
-**Dorgate turns one Linux server into a set of Psiphon proxies you can control from a single, simple menu.**
-
-Psiphon is a free tool that tunnels your traffic out through servers around the
-world. Dorgate runs **one Psiphon tunnel per country** on your own server — all
-at the same time, each on its own port — and gives you a simple panel to start,
-stop, watch, and test them.
-
-You do **not** need to be an expert. If you can copy and paste one command, you
-can install it. Every step below is written for a first-timer.
-
-## 📑 Table of Contents
-
-**Start here (step by step)**
-- [Step 1 — Get a server](#%EF%B8%8F-step-1--get-a-server)
-- [Step 2 — Install Dorgate](#-step-2--install-dorgate)
-- [Step 3 — Start a location](#%EF%B8%8F-step-3--start-a-location)
-
-**Everyday use**
-- [The menu (interactive panel)](#%EF%B8%8F-the-menu-interactive-panel)
-- [Command cheat-sheet](#%EF%B8%8F-command-cheat-sheet)
-- [Locations & ports](#-locations--ports)
-- [Change a location's port](#-change-a-locations-port)
-- [Logs](#-logs)
-- [Firewall & open ports](#-firewall--open-ports)
-- [Ping & speed tests](#-ping--speed-tests)
-- [Start on boot (autostart)](#-start-on-boot-autostart)
-- [Memory saver: idle watcher](#-memory-saver-idle-watcher)
-
-**Integrations**
-- [HTTP API](#-http-api)
-
-**Maintenance**
-- [Update](#%EF%B8%8F-update)
-- [Uninstall](#%EF%B8%8F-uninstall)
-- [Paths](#%EF%B8%8F-paths)
-- [Troubleshooting](#-troubleshooting)
-
-**Security**
-- [Security model](#-security-model)
-- [Reporting a vulnerability](#-reporting-a-vulnerability)
-
-**About**
-- [Features](#-features)
-- [Credits](#-credits) · [Donate](#-donate) · [License](#-license)
-
----
-
-## 🖥️ Step 1 — Get a server
-
-You need a small Linux server (a "VPS"). Almost any cheap one works.
-
-- **Operating system:** any recent Linux with `systemd`. Ubuntu 22/24 and Debian
-  are the most tested; the installer also detects and uses the native package
-  manager on Fedora, RHEL 8+, AlmaLinux, Rocky Linux, CentOS 7, openSUSE, Arch
-  Linux, Manjaro, and Alpine. **x86_64 only** — the Psiphon core binaries are
-  built for x86_64 upstream.
-- **Python:** 3.8 or newer. The installer checks the real version, and on
-  distributions that still ship an older `python3` (RHEL/AlmaLinux 8, openSUSE
-  Leap 15, CentOS 7) it installs a newer one (`python39` / `python311`) and
-  exposes it as `python3`.
-- **Size:** the smallest plan is enough (1 CPU / 512 MB RAM works).
-- **Access:** you log in as `root` (or a user with `sudo`).
-
-> **Alpine note:** the installer is a bash script and Alpine ships `ash` with no
-> bash, so bash must exist before the one-liner can run:
->
-> ```bash
-> apk add --no-cache bash curl
-> ```
->
-> after that, the standard one-liner works (the installer also installs `procps`
-> so the process table is complete).
-
-```bash
-ssh root@YOUR_SERVER_IP
-```
-
-Once you see the server's command prompt, continue to Step 2.
-
-## 📥 Step 2 — Install Dorgate
-
-Copy this line, paste it into your server, and press Enter:
+<br>
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/doryume/dorgate/main/install.sh)
 ```
 
-That's it. The installer does everything for you:
+<sub>One line. Zero Python dependencies. Works on Ubuntu, Debian, Fedora, RHEL, Arch, Alpine and more.</sub>
 
-- ✅ installs `curl`, `ca-certificates`, and `python3` if they are missing
-- ✅ downloads the Psiphon core engine
-- ✅ installs the `dorgate` command **and** the short `kt` alias
-- ✅ creates all the location configs (`AUTO` + 28 countries)
-- ✅ sets up the log, data, and run folders
+</div>
 
-When it finishes, check that it worked:
+---
 
-```bash
-kt version      # should print: Dorgate 1.0.0
-kt doctor       # should show green OK lines
+## ✨ Why Dorgate?
+
+Psiphon is a free tool that tunnels your traffic out through servers around the world. Dorgate runs **one Psiphon tunnel per country on your own server — all at once, each on its own port** — and wraps them in a panel to start, stop, watch and test them.
+
+> You do **not** need to be an expert. If you can copy and paste one command, you can install it.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🌍 Multi-country, simultaneously
+`AUTO` plus **28 country locations**, each with its own fixed SOCKS and HTTP port. Run one, a few, or all of them.
+
+### 🎛️ Interactive panel
+Type `kt` and drive everything with single keypresses — status, logs, ports, tests, updates.
+
+### 🔌 JSON HTTP API
+Everything the panel does is available over a token-protected API. Script it, dashboard it, automate it.
+
+</td>
+<td width="50%" valign="top">
+
+### 🧠 Idle watcher (memory saver)
+Sleeping locations cost a few KB instead of ~40 MB. The first connection wakes the tunnel, and quiet tunnels stop again.
+
+### 🛡️ Hardened by design
+systemd sandboxing, token auth with throttling, validated runtime dirs, sanity-checked downloads.
+
+### 🔄 Non-disruptive updates
+`sudo kt update` keeps your configs, custom ports and running tunnels untouched.
+
+</td>
+</tr>
+</table>
+
+---
+
+## 🧭 How it works
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        A[Browser / App]
+        B[Script / curl]
+        C[Other devices]
+    end
+
+    subgraph Server["🖥️ Your Linux server"]
+        M{{"Dorgate manager<br/><code>kt</code> · panel · API · watcher"}}
+        P1["AUTO<br/>1080 / 8080"]
+        P2["US<br/>1101 / 8101"]
+        P3["DE<br/>1087 / 8087"]
+        P4["… 25 more"]
+    end
+
+    A --> P1
+    B --> P2
+    C --> P3
+    M -. controls .-> P1
+    M -. controls .-> P2
+    M -. controls .-> P3
+    M -. controls .-> P4
+    P1 & P2 & P3 & P4 ==> N(("🌐 Psiphon<br/>network"))
 ```
 
-> 💡 **Want it to auto-start on every reboot?** Add `--enable-autostart` to the
-> install command, or set it up later with `sudo kt autostart on`.
+Each location is its own `psiphon-tunnel-core` process, listening on a **local** SOCKS port and a **local** HTTP port. Dorgate just makes starting, stopping, watching and testing them effortless.
 
-## ▶️ Step 3 — Start a location
+---
 
-The easiest choice is `AUTO`, which lets Psiphon pick the best server for you:
+## 📑 Table of Contents
+
+<details open>
+<summary><b>Start here</b></summary>
+
+- [Requirements](#-requirements)
+- [Quick start (3 steps)](#-quick-start)
+
+</details>
+
+<details open>
+<summary><b>Everyday use</b></summary>
+
+- [The interactive menu](#️-the-interactive-menu)
+- [Command cheat-sheet](#️-command-cheat-sheet)
+- [Locations & ports](#-locations--ports)
+- [Change a location's port](#-change-a-locations-port)
+- [Logs](#-logs)
+- [Firewall & open ports](#-firewall--open-ports)
+- [Ping & speed tests](#-ping--speed-tests)
+- [Start on boot](#-start-on-boot-autostart)
+- [Memory saver: idle watcher](#-memory-saver-idle-watcher)
+
+</details>
+
+<details open>
+<summary><b>Integrations, maintenance & security</b></summary>
+
+- [HTTP API](#-http-api)
+- [Update](#️-update) · [Uninstall](#️-uninstall) · [Paths & env vars](#️-paths--environment-variables)
+- [Troubleshooting](#-troubleshooting)
+- [Security model](#-security-model) · [Reporting a vulnerability](#-reporting-a-vulnerability)
+- [Features](#-feature-list) · [Credits](#-credits) · [License](#-license)
+
+</details>
+
+---
+
+## 📋 Requirements
+
+| | |
+|---|---|
+| **OS** | Any recent Linux with `systemd`. Ubuntu 22/24 and Debian are the most tested. The installer also detects the native package manager on Fedora, RHEL 8+, AlmaLinux, Rocky, CentOS 7, openSUSE, Arch, Manjaro and Alpine. |
+| **Architecture** | **x86_64 only** — the Psiphon core binaries are built for x86_64 upstream. |
+| **Python** | 3.8+. The installer checks the real version and, on distros that ship an older `python3` (RHEL/AlmaLinux 8, openSUSE Leap 15, CentOS 7), installs a newer one (`python39` / `python311`) and exposes it as `python3`. |
+| **Size** | The smallest plan is enough — 1 CPU / 512 MB RAM works. |
+| **Access** | `root`, or a user with `sudo`. |
+
+<details>
+<summary>🏔️ <b>Alpine Linux note</b></summary>
+
+<br>
+
+The installer is a bash script and Alpine ships `ash` without bash, so install bash first:
+
+```bash
+apk add --no-cache bash curl
+```
+
+After that, the standard one-liner works. (The installer also installs `procps` so the process table is complete.)
+
+</details>
+
+---
+
+## 🚀 Quick start
+
+### 🖥️ Step 1 — Get a server
+
+Grab a small Linux VPS (almost any cheap one works) and log in:
+
+```bash
+ssh root@YOUR_SERVER_IP
+```
+
+### 📥 Step 2 — Install Dorgate
+
+Paste this and press Enter:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/doryume/dorgate/main/install.sh)
+```
+
+The installer does everything for you:
+
+- ✅ installs `curl`, `ca-certificates` and `python3` if missing
+- ✅ downloads the Psiphon core engine
+- ✅ installs the `dorgate` command **and** the short `kt` alias
+- ✅ creates all location configs (`AUTO` + 28 countries)
+- ✅ sets up the log, data and run folders
+
+Verify it worked:
+
+```bash
+kt version      # → Dorgate 1.0.0
+kt doctor       # → green OK lines
+```
+
+> 💡 **Want it to auto-start on every reboot?** Add `--enable-autostart` to the install command, or run `sudo kt autostart on` later.
+
+### ▶️ Step 3 — Start a location
+
+`AUTO` lets Psiphon pick the best server for you:
 
 ```bash
 sudo kt start AUTO
-```
-
-Check that it is running:
-
-```bash
 kt status
 ```
 
-Want a specific country instead? Use its two-letter code (see the
-[full list](#-locations--ports)):
+Want a specific country? Use its two-letter code:
 
 ```bash
 sudo kt start US      # United States
 sudo kt start DE      # Germany
-sudo kt start all     # start every location at once
+sudo kt start all     # every location at once
 ```
 
-Each location listens on its **own local ports**. For example:
+Each location listens on its **own local ports**:
 
 ```text
 AUTO  →  SOCKS 127.0.0.1:1080   |  HTTP 127.0.0.1:8080
 US    →  SOCKS 127.0.0.1:1101   |  HTTP 127.0.0.1:8101
 ```
 
-## 🎛️ The menu (interactive panel)
+Point any app at those addresses and you're tunneling. 🎉
+
+---
+
+## 🎛️ The interactive menu
 
 Prefer a menu over typing commands? Just run:
 
@@ -163,61 +234,92 @@ Prefer a menu over typing commands? Just run:
 kt
 ```
 
-You'll get a panel where you can, with a single keypress:
+With a single keypress you can:
 
-- 📊 see full status
-- ▶️ start `AUTO`, or start / stop / restart a chosen location
-- ⏯️ start all / stop all
-- 📜 tail a location's logs
-- 🔁 toggle autostart
-- 🔌 manage the HTTP API server (status / start / stop)
-- 🔧 change a location's SOCKS/HTTP port
-- 🧱 run the firewall / open-port check
-- 📶 run ping / speed tests
-- 🩺 run doctor checks
-- ⬆️ update Dorgate
-- 🗑️ uninstall Dorgate
+| | | |
+|---|---|---|
+| 📊 Full status | ▶️ Start `AUTO` / start, stop, restart a location | ⏯️ Start all / stop all |
+| 📜 Tail a location's logs | 🔁 Toggle autostart | 🔌 Manage the HTTP API server |
+| 🔧 Change a location's ports | 🧱 Firewall / open-port check | 📶 Ping & speed tests |
+| 🩺 Doctor checks | ⬆️ Update Dorgate | 🗑️ Uninstall Dorgate |
 
-`dorgate` and `kt` are the same command — use whichever you like.
+> `dorgate` and `kt` are the same command — use whichever you like.
+
+---
 
 ## ⌨️ Command cheat-sheet
 
+> 🔐 Anything that starts/stops things or changes the system needs `sudo`. Read-only commands (`status`, `locations`, `logs`, `test`, `doctor`) do not.
+
+<details open>
+<summary><b>Core</b></summary>
+
 | Command | What it does |
-| --- | --- |
+|---|---|
 | `kt` | Open the interactive menu |
-| `kt status` | Show server status and every Psiphon instance |
-| `kt locations` | List locations, ports, and config paths |
+| `kt status` | Server status and every Psiphon instance |
+| `kt locations` | List locations, ports and config paths |
 | `sudo kt start AUTO` | Start the automatic location |
 | `sudo kt start US` | Start one country |
 | `sudo kt start all` | Start every location |
-| `sudo kt stop US` | Stop one location |
-| `sudo kt stop all` | Stop every location |
+| `sudo kt stop US` / `sudo kt stop all` | Stop one / every location |
 | `sudo kt restart US` | Restart one location |
-| `kt logs US` | Show the latest log lines for a location |
-| `kt logs US -f` | Follow a location's log live |
+| `kt logs US` · `kt logs US -f` | Latest log lines · follow live |
 | `sudo kt port US --socks 1201 --http 8201` | Change a location's ports |
-| `kt firewall` | Check local ports + UFW/firewalld |
-| `kt ports` | Alias for `kt firewall` |
-| `kt test` | Test all running locations |
-| `kt test AUTO` | Test one location |
+| `kt version` | Show the installed version |
+
+</details>
+
+<details>
+<summary><b>Diagnostics</b></summary>
+
+| Command | What it does |
+|---|---|
+| `kt firewall` (alias `kt ports`) | Check local ports + UFW/firewalld |
+| `kt test` · `kt test AUTO` | Test all running locations · test one |
 | `kt speed US` | Alias for `kt test US` |
 | `kt doctor` | Check prerequisites and install health |
+
+</details>
+
+<details>
+<summary><b>Autostart & idle watcher</b></summary>
+
+| Command | What it does |
+|---|---|
 | `sudo kt autostart on` / `off` | Enable / disable start-on-boot |
-| `sudo DORGATE_AUTO_IDLE=30 kt autostart on` | Boot into the idle watcher (memory saver) |
-| `kt watcher status` | Show idle-watcher state per location |
-| `sudo kt watcher run --auto-idle 15` | Run the watcher in the foreground |
 | `kt autostart status` | Show autostart status |
-| `sudo kt api start` | Install and start the HTTP API service |
-| `kt api status` | Show API state, URL, and a test command |
+| `sudo DORGATE_AUTO_IDLE=30 kt autostart on` | Boot into the idle watcher (memory saver) |
+| `kt watcher status` | Idle-watcher state per location |
+| `sudo kt watcher run --auto-idle 15` | Run the watcher in the foreground |
+
+</details>
+
+<details>
+<summary><b>HTTP API</b></summary>
+
+| Command | What it does |
+|---|---|
+| `sudo kt api start` | Install and start the API service |
+| `kt api status` | Show API state, URL and a test command |
 | `kt api serve` | Run the API in the foreground (no systemd) |
+| `sudo kt api restart` | Restart the API service |
 | `sudo kt api stop` | Stop and remove the API service |
+
+</details>
+
+<details>
+<summary><b>Maintenance</b></summary>
+
+| Command | What it does |
+|---|---|
 | `sudo kt update` | Update in place (keeps configs & running tunnels) |
 | `sudo kt uninstall` | Remove Dorgate (keeps configs & binary) |
 | `sudo kt uninstall --purge` | Remove **everything** |
-| `kt version` | Show the installed version |
 
-> 🔐 Actions that start/stop things or change the system need `sudo`. Read-only
-> actions (`status`, `locations`, `logs`, `test`, `doctor`) do not.
+</details>
+
+---
 
 ## 🌍 Locations & ports
 
@@ -227,56 +329,53 @@ You'll get a panel where you can, with a single keypress:
 AUTO SOCKS: 127.0.0.1:1080     AUTO HTTP: 127.0.0.1:8080
 ```
 
-Each country runs on its own **unique, fixed** ports so they can all run
-together:
+Every country gets its own **unique, fixed** ports, so they can all run together:
 
-```text
-AT SOCKS 1081 / HTTP 8081     JP SOCKS 1095 / HTTP 8095
-BE SOCKS 1082 / HTTP 8082     NL SOCKS 1096 / HTTP 8096
-BG SOCKS 1083 / HTTP 8083     NO SOCKS 1097 / HTTP 8097
-CA SOCKS 1084 / HTTP 8084     PL SOCKS 1098 / HTTP 8098
-CH SOCKS 1085 / HTTP 8085     RO SOCKS 1099 / HTTP 8099
-CZ SOCKS 1086 / HTTP 8086     SE SOCKS 1100 / HTTP 8100
-DE SOCKS 1087 / HTTP 8087     US SOCKS 1101 / HTTP 8101
-DK SOCKS 1088 / HTTP 8088     AU SOCKS 1102 / HTTP 8102
-EE SOCKS 1089 / HTTP 8089     ES SOCKS 1103 / HTTP 8103
-FI SOCKS 1090 / HTTP 8090     ID SOCKS 1104 / HTTP 8104
-FR SOCKS 1091 / HTTP 8091     IE SOCKS 1105 / HTTP 8105
-GB SOCKS 1092 / HTTP 8092     LT SOCKS 1106 / HTTP 8106
-IN SOCKS 1093 / HTTP 8093     RS SOCKS 1107 / HTTP 8107
-IT SOCKS 1094 / HTTP 8094     SG SOCKS 1108 / HTTP 8108
-```
+<details>
+<summary><b>🗺️ Show all 28 countries</b></summary>
 
-The country list (**28 egress regions**) was verified against the **live Psiphon
-client** — the `AvailableEgressRegions` set reported by `psiphon-tunnel-core` on
-the same propagation channel these configs use.
+<br>
 
-> 🧩 **Legacy regions:** `BG` (Bulgaria) and `EE` (Estonia) are kept for backward
-> compatibility but were **not** in the current live region set. They're harmless
-> if unused — a fixed region with no available server just won't connect. To
-> remove them, delete `/etc/psiphon/configs/psiphon.BG.config` and
-> `/etc/psiphon/configs/psiphon.EE.config`.
+| | Code | Country | SOCKS | HTTP | | Code | Country | SOCKS | HTTP |
+|:-:|:-:|---|:-:|:-:|:-:|:-:|---|:-:|:-:|
+| 🇦🇹 | `AT` | Austria | 1081 | 8081 | 🇯🇵 | `JP` | Japan | 1095 | 8095 |
+| 🇧🇪 | `BE` | Belgium | 1082 | 8082 | 🇳🇱 | `NL` | Netherlands | 1096 | 8096 |
+| 🇧🇬 | `BG` | Bulgaria ¹ | 1083 | 8083 | 🇳🇴 | `NO` | Norway | 1097 | 8097 |
+| 🇨🇦 | `CA` | Canada | 1084 | 8084 | 🇵🇱 | `PL` | Poland | 1098 | 8098 |
+| 🇨🇭 | `CH` | Switzerland | 1085 | 8085 | 🇷🇴 | `RO` | Romania | 1099 | 8099 |
+| 🇨🇿 | `CZ` | Czechia | 1086 | 8086 | 🇸🇪 | `SE` | Sweden | 1100 | 8100 |
+| 🇩🇪 | `DE` | Germany | 1087 | 8087 | 🇺🇸 | `US` | United States | 1101 | 8101 |
+| 🇩🇰 | `DK` | Denmark | 1088 | 8088 | 🇦🇺 | `AU` | Australia | 1102 | 8102 |
+| 🇪🇪 | `EE` | Estonia ¹ | 1089 | 8089 | 🇪🇸 | `ES` | Spain | 1103 | 8103 |
+| 🇫🇮 | `FI` | Finland | 1090 | 8090 | 🇮🇩 | `ID` | Indonesia | 1104 | 8104 |
+| 🇫🇷 | `FR` | France | 1091 | 8091 | 🇮🇪 | `IE` | Ireland | 1105 | 8105 |
+| 🇬🇧 | `GB` | United Kingdom | 1092 | 8092 | 🇱🇹 | `LT` | Lithuania | 1106 | 8106 |
+| 🇮🇳 | `IN` | India | 1093 | 8093 | 🇷🇸 | `RS` | Serbia | 1107 | 8107 |
+| 🇮🇹 | `IT` | Italy | 1094 | 8094 | 🇸🇬 | `SG` | Singapore | 1108 | 8108 |
 
-> 🔒 **Ports are stable across updates.** New locations always take the next free
-> port instead of renumbering existing ones, so your firewall rules keep working.
+</details>
+
+The country list (**28 egress regions**) was verified against the **live Psiphon client** — the `AvailableEgressRegions` set reported by `psiphon-tunnel-core` on the same propagation channel these configs use.
+
+> 🧩 **¹ Legacy regions:** `BG` and `EE` are kept for backward compatibility but were **not** in the current live region set. They're harmless if unused — a fixed region with no available server just won't connect. To remove them, delete `/etc/psiphon/configs/psiphon.BG.config` and `/etc/psiphon/configs/psiphon.EE.config`.
+
+> 🔒 **Ports are stable across updates.** New locations always take the next free port instead of renumbering existing ones, so your firewall rules keep working.
+
+---
 
 ## 🔧 Change a location's port
 
-Each location's ports live in its own config file. If a default port is already
-taken on your server (say something else uses `1092`), reassign it:
+If a default port is already taken on your server (say something else uses `1092`), reassign it:
 
 ```bash
 sudo kt port GB --socks 1201 --http 8201
 sudo kt port GB --socks 1201          # change SOCKS only, keep HTTP
+sudo kt restart GB                    # apply, if the location is running
 ```
 
-You can also do this from the panel with `p) Change location port`. Dorgate
-rejects ports that clash with another location or fall out of range. If the
-location is running, restart it to apply the change:
+You can also do this from the panel with `p) Change location port`. Dorgate rejects ports that clash with another location or fall out of range.
 
-```bash
-sudo kt restart GB
-```
+---
 
 ## 📜 Logs
 
@@ -287,40 +386,41 @@ Every location writes its own log file:
 /var/log/dorgate/psiphon.US.log
 ```
 
-View them:
-
 ```bash
 kt logs AUTO       # last lines
 kt logs US -f      # follow live (Ctrl-C to stop)
 ```
 
-## 🧱 Firewall & open ports
+---
 
-Check which ports are listening and what your firewall allows:
+## 🧱 Firewall & open ports
 
 ```bash
 kt firewall
 ```
 
-It reports:
+Reports:
 
 - whether each SOCKS/HTTP port is free or listening
 - UFW status and matching allow rules
 - firewalld status and matching allowed ports
+
+---
 
 ## 📶 Ping & speed tests
 
 Test running locations through their SOCKS proxy:
 
 ```bash
-kt test           # test all running locations
-kt test AUTO      # test one
+kt test           # all running locations
+kt test AUTO      # one location
 kt speed US       # alias for: kt test US
 ```
 
-Only **running** locations can be tested. A stopped one shows `not listening`.
+Only **running** locations can be tested — a stopped one shows `not listening`.
 
-Options:
+<details>
+<summary><b>Test options</b></summary>
 
 ```bash
 kt test AUTO --no-speed
@@ -329,12 +429,15 @@ kt test AUTO --url https://www.gstatic.com/generate_204
 kt test AUTO --speed-url https://speed.cloudflare.com/__down?bytes=1048576
 ```
 
-> ℹ️ The "ping" value is HTTPS request latency **through the proxy**, not ICMP
-> ping.
+</details>
+
+> ℹ️ The "ping" value is HTTPS request latency **through the proxy**, not ICMP ping.
+
+---
 
 ## 🔁 Start on boot (autostart)
 
-Dorgate starts every configured location automatically when the server reboots:
+Dorgate can start every configured location automatically when the server reboots:
 
 ```bash
 sudo kt autostart on       # enable
@@ -343,19 +446,29 @@ kt autostart status        # check
 systemctl status dorgate.service
 ```
 
+---
+
 ## 🧠 Memory saver: idle watcher
 
-Every Psiphon tunnel costs roughly **35-40 MB of RAM even with zero traffic**.
-On a small server with several locations, that is the single biggest memory
-cost, and tuning the Go runtime barely moves it (we measured ~1 MB).
+Every Psiphon tunnel costs roughly **35–40 MB of RAM even with zero traffic**. On a small server with several locations, that is the biggest memory cost — and tuning the Go runtime barely moves it (we measured ~1 MB).
 
-The idle watcher flips the model, similar to systemd socket activation: while
-a location is unused, a tiny stub inside the manager (a few KB) listens on its
-SOCKS/HTTP ports instead of a full tunnel. The **first connection wakes the
-real tunnel**, the manager splices that client through, and a tunnel that
-stays quiet for the configured time is stopped again. The `AUTO` location is
-always exempt: it stays up as the around-the-clock fallback, so a client that
-hits a still-sleeping location can be pointed at AUTO as a safety net.
+The idle watcher flips the model, similar to systemd socket activation:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Standby: watcher starts
+    Standby: 💤 Standby<br/>tiny stub listens on the ports<br/>(a few KB)
+    Running: 🟢 Running<br/>real tunnel (~40 MB)
+    Standby --> Running: first connection wakes the tunnel
+    Running --> Running: traffic keeps it awake
+    Running --> Standby: quiet for the idle timeout
+```
+
+- While a location is unused, a tiny stub inside the manager listens on its SOCKS/HTTP ports instead of a full tunnel.
+- The **first connection wakes the real tunnel**, and the manager splices that client through.
+- A tunnel that stays quiet for the configured time is stopped again.
+- `AUTO` is always exempt — it stays up as the around-the-clock fallback, so a client that hits a still-sleeping location can be pointed at `AUTO` as a safety net.
 
 ```bash
 sudo DORGATE_AUTO_IDLE=30 dorgate autostart on   # boot into the watcher
@@ -363,26 +476,24 @@ sudo dorgate watcher status                        # per-location idle state
 sudo dorgate watcher run --auto-idle 15            # foreground, no systemd
 ```
 
-- `DORGATE_AUTO_IDLE=<minutes>` stops tunnels unused this long (0 or unset =
-  disabled, plain `start all` boot as before). With it set, `autostart on`
-  writes a `Type=simple` unit running `watcher run`; without it, the classic
-  `Type=oneshot` unit running `start all`.
-- `DORGATE_IDLE_POLL_SECONDS=<n>` (default 30, minimum 2) poll interval.
+<details>
+<summary><b>Details & settings</b></summary>
+
+- `DORGATE_AUTO_IDLE=<minutes>` stops tunnels unused this long (0 or unset = disabled, plain `start all` boot as before). With it set, `autostart on` writes a `Type=simple` unit running `watcher run`; without it, the classic `Type=oneshot` unit running `start all`.
+- `DORGATE_IDLE_POLL_SECONDS=<n>` — poll interval (default 30, minimum 2).
 - Traffic through a tunnel keeps it awake; quiet ones stop after the timeout.
-- Locations started manually are never stopped by the watcher, and a manual
-  start while a location is in standby asks the watcher to free its ports
-  first (a root-only control socket under the run dir, no network exposure).
+- Locations started manually are never stopped by the watcher, and a manual start while a location is in standby asks the watcher to free its ports first (a root-only control socket under the run dir, no network exposure).
 - Query state over the API with `GET /api/watcher`.
 
-**Client note:** connections that arrive while a tunnel is still starting
-(about 1-2 s) are refused, so clients should retry. Keep AUTO running and
-pointed at the same egress region if your clients cannot retry.
+</details>
+
+> ⚠️ **Client note:** connections that arrive while a tunnel is still starting (about 1–2 s) are refused, so clients should retry. Keep `AUTO` running and pointed at the same egress region if your clients cannot retry.
+
+---
 
 ## 🔌 HTTP API
 
-Everything the panel does is also available over a small JSON HTTP API, so you
-can drive Dorgate from a script, a dashboard, or another app. It uses only the
-Python standard library — no extra dependencies.
+Everything the panel does is also available over a small JSON HTTP API — drive Dorgate from a script, a dashboard or another app. It uses only the Python standard library: **no extra dependencies**.
 
 ### Start it
 
@@ -394,23 +505,17 @@ sudo kt api stop           # stop and remove the service
 kt api serve               # run in the foreground (Ctrl-C to stop, no systemd)
 ```
 
-By default the API listens on **`127.0.0.1:8900`** — loopback only, so it is not
-reachable from the internet. Change that with `--host` / `--port`:
+By default the API listens on **`127.0.0.1:8900`** — loopback only, so it is not reachable from the internet. Change that with `--host` / `--port`:
 
 ```bash
 sudo kt api start --host 127.0.0.1 --port 9000
 ```
 
-> ⚠️ Binding to a public address (`--host 0.0.0.0`) exposes the API to the
-> network. Only do this together with a firewall rule limited to trusted IPs,
-> and treat the token as a password.
+> ⚠️ Binding to a public address (`--host 0.0.0.0`) exposes the API to the network. Only do this together with a firewall rule limited to trusted IPs, and treat the token as a password.
 
 ### Authentication
 
-Every request needs the token. It is generated on first use and stored in
-`/etc/psiphon/api-token` with `0600` permissions. Send it as a header — there
-is deliberately **no query-parameter form**, because a token in the URL is
-world-readable in `/proc/<pid>/cmdline` and persists in shell history:
+Every request needs the token. It's generated on first use and stored in `/etc/psiphon/api-token` with `0600` permissions. Send it as a header — there is deliberately **no query-parameter form**, because a token in the URL is world-readable in `/proc/<pid>/cmdline` and persists in shell history:
 
 ```bash
 TOKEN=$(sudo cat /etc/psiphon/api-token)
@@ -419,21 +524,19 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8900/api/status
 curl -s -H "X-Api-Token: $TOKEN"          http://127.0.0.1:8900/api/status
 ```
 
-Requests without a valid token get `401`, and repeated failures from the same
-address are throttled with `429`. Set `DORGATE_API_TOKEN` in the
-environment to override the token file (useful for rotation without touching
-disk) — the environment value always wins.
+Requests without a valid token get `401`, and repeated failures from the same address are throttled with `429`. Set `DORGATE_API_TOKEN` in the environment to override the token file (handy for rotation without touching disk) — the environment value always wins.
 
 ### Endpoints
 
 | Method | Endpoint | What it does |
-| --- | --- | --- |
+|:-:|---|---|
 | `GET` | `/` | List every endpoint |
 | `GET` | `/api/version` | Version and update source |
 | `GET` | `/api/status` | Full server + per-location status |
 | `GET` | `/api/locations` | Configured locations, ports, config paths |
 | `GET` | `/api/logs/{LOC}?lines=100` | Tail one location's log (`lines` max 2000) |
-| `GET` | `/api/autostart` | autostart state |
+| `GET` | `/api/autostart` | Autostart state |
+| `GET` | `/api/watcher` | Idle-watcher state |
 | `GET` | `/api/doctor` | Run the doctor checks |
 | `POST` | `/api/start/{LOC\|all}` | Start locations |
 | `POST` | `/api/stop/{LOC\|all}` | Stop locations |
@@ -442,10 +545,7 @@ disk) — the environment value always wins.
 | `POST` | `/api/autostart/{on\|off\|toggle}` | Change autostart |
 | `POST` | `/api/port/{LOC}` | Change ports: `{"socks": 1201, "http": 8201}` |
 
-`{LOC}` is a location code (`AUTO`, `US`, `DE`, …). Endpoints that change the
-system (`start`, `stop`, `restart`, `autostart`, `port`) need the service to run
-as root and return `403` otherwise — when you install it with `sudo kt api
-start` that is already the case.
+`{LOC}` is a location code (`AUTO`, `US`, `DE`, …). Endpoints that change the system (`start`, `stop`, `restart`, `autostart`, `port`) need the service to run as root and return `403` otherwise — installing with `sudo kt api start` already covers this.
 
 ### Example
 
@@ -468,7 +568,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/logs/AUTO?lines=50"
 ```
 
-Useful environment overrides for the API:
+<details>
+<summary><b>API environment overrides</b></summary>
 
 ```bash
 DORGATE_API_HOST=127.0.0.1        # bind address
@@ -477,9 +578,11 @@ DORGATE_API_TOKEN_FILE=/etc/psiphon/api-token
 DORGATE_API_TOKEN=...             # token override (wins over the file)
 ```
 
-## ⬆️ Update
+</details>
 
-Update an existing install to the latest version:
+---
+
+## ⬆️ Update
 
 ```bash
 sudo kt update
@@ -487,7 +590,7 @@ sudo kt update
 
 **Updates are non-disruptive by design** — a running server keeps working:
 
-- ✅ your existing configs are kept, **including custom ports**
+- ✅ existing configs are kept, **including custom ports**
 - ✅ the Psiphon core binary is kept as-is (not re-downloaded)
 - ✅ running tunnels are **not** stopped; autostart is **not** changed
 - ✅ only **new** location configs are added
@@ -498,49 +601,40 @@ New locations are added but not started automatically. Start them when ready:
 sudo kt start all
 ```
 
-Optional, opt-in refreshes (these *can* be disruptive):
+<details>
+<summary><b>Optional, opt-in refreshes (can be disruptive)</b></summary>
 
 ```bash
 sudo kt update --force-psiphon    # also re-download the core binary
 sudo kt update --force-configs    # overwrite configs (RESETS custom ports)
 ```
 
-You can also update from the panel (`u) Update Dorgate`) or by re-running the
-one-line installer — it behaves the same safe way.
+</details>
 
-> 📝 `kt update` pulls from GitHub `main`. See the
-> [CHANGELOG](CHANGELOG.md) for what changed between versions.
+You can also update from the panel (`u) Update Dorgate`) or by re-running the one-line installer — it behaves the same safe way.
+
+> 📝 `kt update` pulls from GitHub `main`. See the [CHANGELOG](CHANGELOG.md) for what changed between versions.
+
+---
 
 ## 🗑️ Uninstall
-
-Remove Dorgate with one command:
 
 ```bash
 sudo kt uninstall
 ```
 
-This stops all locations, disables and removes the `dorgate.service`, removes
-the `dorgate` and `kt` commands, and removes the runtime directories
-(`/run/dorgate`, `/var/log/dorgate`, `/tmp/psiphon`). Your configs and the
-Psiphon binary in `/etc/psiphon` are **kept** by default.
-
-Remove **everything**, including configs and the binary:
+This stops all locations, disables and removes `dorgate.service`, removes the `dorgate` and `kt` commands, and removes the runtime directories (`/run/dorgate`, `/var/log/dorgate`, `/tmp/psiphon`). Your configs and the Psiphon binary in `/etc/psiphon` are **kept** by default.
 
 ```bash
-sudo kt uninstall --purge
-```
-
-Skip the confirmation prompt (for scripts):
-
-```bash
-sudo kt uninstall --yes
+sudo kt uninstall --purge            # remove EVERYTHING, incl. configs and binary
+sudo kt uninstall --yes              # skip the confirmation prompt (scripts)
 sudo kt uninstall --purge --yes
 ```
 
 You can also uninstall from the panel (`x) Uninstall Dorgate`).
 
 <details>
-<summary>Manual cleanup (if the <code>kt</code> command is already gone)</summary>
+<summary><b>Manual cleanup (if the <code>kt</code> command is already gone)</b></summary>
 
 ```bash
 sudo systemctl disable --now dorgate.service 2>/dev/null || true
@@ -553,9 +647,9 @@ sudo rm -rf /etc/psiphon   # only if you also want to delete configs and the bin
 
 </details>
 
-## 🗂️ Paths
+---
 
-Default paths:
+## 🗂️ Paths & environment variables
 
 ```text
 Psiphon binary: /etc/psiphon/psiphon-tunnel-core-x86_64
@@ -568,7 +662,8 @@ API unit:       /etc/systemd/system/dorgate-api.service
 API token:      /etc/psiphon/api-token
 ```
 
-Runtime overrides (environment variables):
+<details>
+<summary><b>Runtime overrides</b></summary>
 
 ```bash
 DORGATE_BIN=/path/to/psiphon-tunnel-core-x86_64
@@ -581,84 +676,45 @@ DORGATE_API_SERVICE_PATH=/etc/systemd/system/dorgate-api.service
 DORGATE_API_TOKEN_FILE=/etc/psiphon/api-token
 ```
 
-Optional Go runtime tuning for the tunnel processes (**off by default**):
+</details>
+
+<details>
+<summary><b>Go runtime tuning (off by default)</b></summary>
 
 ```bash
 DORGATE_GOGC=50                 # GC target percentage (default: Go's own value)
 DORGATE_GOMEMLIMIT=45MiB        # soft memory limit per tunnel process
 ```
 
-Idle watcher (memory saver):
+These are opt-in on purpose. The Go runtime defaults are a safe baseline; lowering `GOGC` or setting a tight `GOMEMLIMIT` trades **more CPU** for a smaller resident set, which can hurt a small or single-core server. Set `DORGATE_*` in the environment before starting, or add them to the systemd unit, then `sudo kt restart all`. If set, they are also written into the autostart unit so reboots behave the same as manual starts. An explicit `DORGATE_*` value always wins over an inherited `GOGC`/`GOMEMLIMIT`.
+
+</details>
+
+<details>
+<summary><b>Idle watcher & installer overrides</b></summary>
 
 ```bash
+# Idle watcher
 DORGATE_AUTO_IDLE=30             # stop tunnels unused this many minutes (0 = off)
 DORGATE_IDLE_POLL_SECONDS=30     # watcher poll interval (minimum 2)
-```
 
-These are opt-in on purpose. The Go runtime defaults are a safe baseline;
-lowering `GOGC` or setting a tight `GOMEMLIMIT` trades **more CPU** for a smaller
-resident set, which can hurt a small or single-core server. Set `DORGATE_*` in
-the environment before starting, or add them to the systemd unit, then
-`sudo kt restart all`. If set, they are also written into the autostart unit so
-reboots behave the same as manual starts. An explicit `DORGATE_*` value always
-wins over an inherited `GOGC`/`GOMEMLIMIT`.
-
-Installer overrides:
-
-```bash
+# Installer
 DORGATE_INSTALL_PATH=/usr/local/bin/dorgate
 DORGATE_SHORT_PATH=/usr/local/bin/kt
 DORGATE_GITHUB_REPO=doryume/dorgate
 DORGATE_GITHUB_REF=main
 ```
 
-## 🔐 Security model
+</details>
 
-Dorgate runs **as root** (starting and stopping tunnels requires it), so the
-security design is built around protecting that surface. The short version —
-full details in [SECURITY.md](SECURITY.md):
-
-- **The HTTP API is the only network-facing surface**, and it listens on
-  `127.0.0.1` by default. Every request needs the token (headers only — the
-  URL query form was deliberately removed because tokens in URLs are readable
-  via `/proc/<pid>/cmdline`); repeated failures from one address are throttled
-  with `429`.
-- **The API token is a root-equivalent secret.** It is generated with 192 bits
-  of entropy, stored `0600`, and comparing it is constant-time. Treat it like
-  a password; rotate it by deleting the token file or setting
-  `DORGATE_API_TOKEN`.
-- **systemd sandboxing** is applied to both units (`ProtectSystem=strict`,
-  `NoNewPrivileges`, `MemoryDenyWriteExecute`, bounded `ReadWritePaths`), so a
-  bug in the manager or the tunnel does not automatically mean the whole
-  filesystem is writable. Tunnels still connect normally under the sandbox.
-- **Runtime directories are validated** — the manager refuses to use a data
-  directory that someone else pre-created in `/tmp` (a known local-attack
-  pattern against root services).
-- **Downloads are sanity-checked** before being executed as root (size +
-  ELF/x86-64 header). The bootstrap still fetches code over TLS from GitHub;
-  pin `DORGATE_GITHUB_REF` to a tag if you want a frozen supply chain.
-
-> 🔎 Found a security bug? See [Reporting a vulnerability](#-reporting-a-vulnerability)
-> — please do not open a public issue.
-
-## 🚨 Reporting a vulnerability
-
-Please report security issues **privately**, via GitHub's
-[private vulnerability reporting](https://github.com/doryume/dorgate/security/advisories/new)
-on this repository.
-
-Please include: the affected version (`kt version`), the distribution, what
-you did, what you expected, and — if possible — a minimal reproduction. You
-will get an acknowledgement within a few days, and credit in the changelog
-unless you prefer to stay anonymous.
-
-Please **do not** open a public issue for anything you believe is
-exploitable, and do not test against servers you do not own.
+---
 
 ## 🩹 Troubleshooting
 
 <details>
-<summary><code>Psiphon binary not found</code></summary>
+<summary><b><code>Psiphon binary not found</code></b></summary>
+
+<br>
 
 Run the bootstrap installer again:
 
@@ -669,7 +725,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doryume/dorgate/main/install
 </details>
 
 <details>
-<summary><code>not listening</code> in a speed test</summary>
+<summary><b><code>not listening</code> in a speed test</b></summary>
+
+<br>
 
 Start the location first, then test it:
 
@@ -681,9 +739,11 @@ kt test AUTO
 </details>
 
 <details>
-<summary>Permission errors</summary>
+<summary><b>Permission errors</b></summary>
 
-Starting, stopping, restarting, and autostart need root:
+<br>
+
+Starting, stopping, restarting and autostart need root:
 
 ```bash
 sudo kt start AUTO
@@ -693,24 +753,26 @@ sudo kt stop all
 </details>
 
 <details>
-<summary>Check overall health</summary>
+<summary><b>Check overall health</b></summary>
+
+<br>
 
 ```bash
 kt doctor
 kt status
-  kt locations
-  ```
+kt locations
+```
 
 </details>
 
 <details>
-<summary>API returns <code>401</code> or <code>403</code></summary>
+<summary><b>API returns <code>401</code> or <code>403</code></b></summary>
 
-`401` means the token is missing or wrong — send it as shown in
-[HTTP API](#-http-api). `403` means the endpoint needs root: install the API as
-a service with `sudo kt api start`, or run `sudo kt api serve`.
+<br>
 
-To check it is up, and to read the token:
+`401` means the token is missing or wrong — send it as shown in [HTTP API](#-http-api). `403` means the endpoint needs root: install the API as a service with `sudo kt api start`, or run `sudo kt api serve`.
+
+To check it's up, and to read the token:
 
 ```bash
 kt api status
@@ -719,26 +781,51 @@ sudo cat /etc/psiphon/api-token
 
 </details>
 
+---
 
-## ✨ Features
+## 🔐 Security model
+
+Dorgate runs **as root** (starting and stopping tunnels requires it), so the design is built around protecting that surface. Short version — full details in [SECURITY.md](SECURITY.md):
+
+| 🛡️ Layer | How it's protected |
+|---|---|
+| **Network surface** | The HTTP API is the only network-facing piece and listens on `127.0.0.1` by default. Every request needs the token (headers only — the URL query form was removed on purpose); repeated failures from one address are throttled with `429`. |
+| **API token** | A root-equivalent secret: 192 bits of entropy, stored `0600`, compared in constant time. Treat it like a password; rotate by deleting the token file or setting `DORGATE_API_TOKEN`. |
+| **systemd sandboxing** | Both units use `ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute` and bounded `ReadWritePaths`, so a bug in the manager or tunnel doesn't automatically mean a writable filesystem. Tunnels still connect normally under the sandbox. |
+| **Runtime directories** | Validated — the manager refuses to use a data directory that someone else pre-created in `/tmp` (a known local-attack pattern against root services). |
+| **Downloads** | Sanity-checked before being executed as root (size + ELF/x86-64 header). The bootstrap still fetches code over TLS from GitHub; pin `DORGATE_GITHUB_REF` to a tag for a frozen supply chain. |
+
+### 🚨 Reporting a vulnerability
+
+Please report security issues **privately** via GitHub's [private vulnerability reporting](https://github.com/doryume/dorgate/security/advisories/new).
+
+Include: the affected version (`kt version`), the distribution, what you did, what you expected and — if possible — a minimal reproduction. You'll get an acknowledgement within a few days, and credit in the changelog unless you prefer to stay anonymous.
+
+Please **do not** open a public issue for anything you believe is exploitable, and do not test against servers you don't own.
+
+---
+
+## 📦 Feature list
 
 - One-line install on a fresh Ubuntu server
 - Multi-distribution installer (apt, dnf, yum, zypper, pacman, apk)
-- Interactive terminal panel
-- Short command alias: `kt`
+- Interactive terminal panel + short alias `kt`
 - `AUTO` location on SOCKS `1080` / HTTP `8080`
 - **28** country locations on unique ports (verified against the live client)
 - Customizable per-location SOCKS/HTTP ports (CLI or panel)
-- Start / stop / restart one location or all locations
+- Start / stop / restart one location or all
 - Full status view with server usage and per-process Psiphon CPU/RAM
 - Separate log file per location
 - Firewall / open-port checker for UFW and firewalld
 - Per-location ping and download speed tests through SOCKS
+- Idle watcher that cuts RAM for unused locations
 - Safe, non-disruptive in-place updates
 - Clean uninstall (with optional purge)
 - Optional `systemd` autostart
-- **JSON HTTP API** with token auth, for programmatic control
+- **JSON HTTP API** with token auth for programmatic control
 - **No Python package dependencies**
+
+---
 
 ## 🙌 Credits
 
@@ -746,17 +833,22 @@ sudo cat /etc/psiphon/api-token
 - Psiphon tunnel core binary — [Psiphon-Labs](https://github.com/Psiphon-Labs)
 - Psiphon Linux reference project — [SpherionOS/PsiphonLinux](https://github.com/SpherionOS/PsiphonLinux)
 
+## 💖 Donate
+
+If Dorgate saves you time, consider supporting the project — see the [Donate](#-donate) details in the repository.
+
 ## 📄 License
 
 [MIT](LICENSE) © Dorgate contributors · بازنویسی از xPsiphon © IzumiRain
 
+Fork of [xPsiphon](https://github.com/IzumiRain/xPsiphon) by [IzumiRain](https://github.com/IzumiRain)
+
 <div align="center">
 
-<sub>
+<br>
 
-Fork of <a href="https://github.com/IzumiRain/xPsiphon">xPsiphon</a> by <a href="https://github.com/IzumiRain">IzumiRain</a><br>
+**[⬆ Back to top](#-dorgate)** · [فارسی](README.fa.md) · [Changelog](CHANGELOG.md)
 
-<a href="README.fa.md">فارسی</a> · <a href="CHANGELOG.md">Changelog</a>
+<sub>Made with 🌑 for people who just want it to work.</sub>
 
-</sub>
 </div>
