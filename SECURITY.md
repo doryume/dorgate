@@ -1,14 +1,5 @@
 # Security Policy
 
-## Supported versions
-
-Only the latest release receives security fixes.
-
-| Version | Supported |
-| --- | --- |
-| 1.0.0 | ✅ |
-| < 1.0.0 | ❌ |
-
 ## Reporting a vulnerability
 
 **Please do not open a public issue for a security problem.**
@@ -19,7 +10,7 @@ on this repository.
 
 Include:
 
-- the affected version (`xp version`) and distribution (`cat /etc/os-release`);
+- the affected version (`kt version`) and distribution (`cat /etc/os-release`);
 - what you did and what happened;
 - a minimal reproduction, if you have one;
 - your assessment of impact, if you have one (we will verify independently).
