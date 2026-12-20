@@ -1,0 +1,3299 @@
+#!/usr/bin/env python3
+"""
+Dorgate terminal manager.
+
+Runs and manages one Psiphon tunnel-core process per location config.
+Designed for Ubuntu servers with only Python 3 standard library available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Sequence
+from urllib.parse import parse_qs, urlparse
+
+
+VERSION = "1.0.0"
+APP_NAME = "dorgate"
+SHORT_NAME = "kt"
+SERVICE_NAME = "dorgate.service"
+DEFAULT_BIN = "/etc/psiphon/psiphon-tunnel-core-x86_64"
+DEFAULT_CONF_DIR = "/etc/psiphon/configs"
+DEFAULT_DATA_DIR = "/tmp/psiphon"
+DEFAULT_LOG_DIR = "/var/log/dorgate"
+DEFAULT_RUN_DIR = "/run/dorgate"
+DEFAULT_SERVICE_PATH = f"/etc/systemd/system/{SERVICE_NAME}"
+GITHUB_REPO = os.environ.get("DORGATE_GITHUB_REPO", "doryume/dorgate")
+GITHUB_REF = os.environ.get("DORGATE_GITHUB_REF", "main")
+RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_REF}"
+INSTALLER_URL = f"{RAW_BASE}/install.sh"
+ONE_LINE_INSTALL = f"bash <(curl -fsSL {INSTALLER_URL})"
+DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
+DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
+API_SERVICE_NAME = "dorgate-api.service"
+DEFAULT_API_HOST = "127.0.0.1"
+DEFAULT_API_PORT = 8900
+DEFAULT_API_TOKEN_FILE = "/etc/psiphon/api-token"
+DEFAULT_API_SERVICE_PATH = f"/etc/systemd/system/{API_SERVICE_NAME}"
+
+IDLE_STANDBY_DIRNAME = "idle-standby"
+DEFAULT_AUTO_IDLE_MINUTES = 30
+DEFAULT_IDLE_POLL_SECONDS = 30.0
+IDLE_POLL_SECONDS_MIN = 2.0
+IDLE_STARTUP_TIMEOUT_SECONDS = 60.0
+IDLE_SPLICE_CHUNK = 65536
+IDLE_STANDBY_BACKLOG = 8
+
+
+@dataclass(frozen=True)
+class Paths:
+    psiphon_bin: Path
+    conf_dir: Path
+    data_dir: Path
+    log_dir: Path
+    run_dir: Path
+    service_path: Path
+    api_token_file: Path
+    api_service_path: Path
+    command_path: str
+
+
+@dataclass(frozen=True)
+class Location:
+    code: str
+    name: str
+    config_path: Path
+    socks_port: str
+    http_port: str
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    pid: int
+    cpu: str
+    mem: str
+    rss: str
+    elapsed: str
+    command: str
+
+
+def env_path(name: str, default: str) -> Path:
+    return Path(os.environ.get(name, default)).expanduser()
+
+
+def go_runtime_env() -> dict[str, str]:
+    """Optional Go runtime tuning for the tunnel processes.
+
+    Off by default: the Go runtime's own defaults are a safe baseline, and
+    forcing an aggressive GC or a hard memory limit can raise CPU use on small
+    servers. Operators who want to trade CPU for a smaller resident set can
+    opt in per install:
+
+        DORGATE_GOGC=50
+        DORGATE_GOMEMLIMIT=45MiB
+
+    An explicit DORGATE_* value wins over an inherited GOGC/GOMEMLIMIT, so the
+    manager's own setting is always the one that takes effect.
+    """
+    env: dict[str, str] = {}
+    gogc = os.environ.get("DORGATE_GOGC", "").strip()
+    if gogc:
+        env["GOGC"] = gogc
+    gomemlimit = os.environ.get("DORGATE_GOMEMLIMIT", "").strip()
+    if gomemlimit:
+        env["GOMEMLIMIT"] = gomemlimit
+    return env
+
+
+def build_paths() -> Paths:
+    command_path = os.environ.get("DORGATE_COMMAND", shutil.which(APP_NAME) or "/usr/local/bin/dorgate")
+    return Paths(
+        psiphon_bin=env_path("DORGATE_BIN", DEFAULT_BIN),
+        conf_dir=env_path("DORGATE_CONF_DIR", DEFAULT_CONF_DIR),
+        data_dir=env_path("DORGATE_DATA_DIR", DEFAULT_DATA_DIR),
+        log_dir=env_path("DORGATE_LOG_DIR", DEFAULT_LOG_DIR),
+        run_dir=env_path("DORGATE_RUN_DIR", DEFAULT_RUN_DIR),
+        service_path=env_path("DORGATE_SERVICE_PATH", DEFAULT_SERVICE_PATH),
+        api_token_file=env_path("DORGATE_API_TOKEN_FILE", DEFAULT_API_TOKEN_FILE),
+        api_service_path=env_path("DORGATE_API_SERVICE_PATH", DEFAULT_API_SERVICE_PATH),
+        command_path=command_path,
+    )
+
+
+def supports_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+class Color:
+    enabled = supports_color()
+
+    @classmethod
+    def paint(cls, text: str, code: str) -> str:
+        if not cls.enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    @classmethod
+    def green(cls, text: str) -> str:
+        return cls.paint(text, "32")
+
+    @classmethod
+    def red(cls, text: str) -> str:
+        return cls.paint(text, "31")
+
+    @classmethod
+    def yellow(cls, text: str) -> str:
+        return cls.paint(text, "33")
+
+    @classmethod
+    def cyan(cls, text: str) -> str:
+        return cls.paint(text, "36")
+
+    @classmethod
+    def bold(cls, text: str) -> str:
+        return cls.paint(text, "1")
+
+
+def print_error(message: str) -> None:
+    print(f"{Color.red('error:')} {message}", file=sys.stderr)
+
+
+def print_warning(message: str) -> None:
+    print(f"{Color.yellow('warning:')} {message}")
+
+
+def require_root(action: str) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise SystemExit(f"{action} requires root. Re-run with sudo.")
+
+
+def ensure_dirs(paths: Paths) -> None:
+    """Create runtime dirs, refusing directories we do not fully own.
+
+    The default data dir lives under /tmp, which is world-writable: a local
+    user can pre-create it (or plant symlinks inside it) so that root-run
+    tunnels write into attacker-chosen locations. An existing directory must
+    therefore be owned by the current user and not group/world-writable.
+    """
+    for directory in (paths.data_dir, paths.log_dir, paths.run_dir):
+        if directory.exists():
+            info = directory.stat()
+            foreign = hasattr(os, "geteuid") and info.st_uid != os.geteuid()
+            if foreign or info.st_mode & 0o022:
+                raise SystemExit(
+                    f"refusing to use {directory}: it is owned by uid "
+                    f"{info.st_uid} with mode {info.st_mode & 0o777:o}, not by "
+                    f"the current user with a private mode. This directory "
+                    f"receives root-owned tunnel state, so a pre-planted or "
+                    f"group-writable copy is a local-attack pattern. Remove it "
+                    f"(sudo rm -rf {directory}) and re-run."
+                )
+        directory.mkdir(parents=True, exist_ok=True)
+        if directory == paths.data_dir:
+            # Tunnel datastore: keep it private to root.
+            directory.chmod(0o700)
+
+
+def read_json_config(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+
+
+def discover_locations(paths: Paths) -> list[Location]:
+    if not paths.conf_dir.exists():
+        return []
+
+    locations: list[Location] = []
+    def sort_key(config_path: Path) -> tuple[int, str]:
+        return (0 if config_path.name == "psiphon.AUTO.config" else 1, config_path.name)
+
+    for config_path in sorted(paths.conf_dir.glob("psiphon.*.config"), key=sort_key):
+        match = re.fullmatch(r"psiphon\.([A-Za-z0-9_-]+)\.config", config_path.name)
+        if not match:
+            continue
+        code = match.group(1).upper()
+        try:
+            data = read_json_config(config_path)
+        except ValueError as exc:
+            print_warning(str(exc))
+            data = {}
+
+        egress = str(data.get("EgressRegion") or code).upper()
+        locations.append(
+            Location(
+                code=code,
+                name=egress,
+                config_path=config_path,
+                socks_port=str(data.get("LocalSocksProxyPort", "-")),
+                http_port=str(data.get("LocalHttpProxyPort", "-")),
+            )
+        )
+    return locations
+
+
+def location_kind(location: Location) -> str:
+    return "Auto" if location.code == "AUTO" else "Fixed"
+
+
+def normalize_code(code: str) -> str:
+    return code.strip().upper()
+
+
+def location_map(paths: Paths) -> dict[str, Location]:
+    return {location.code: location for location in discover_locations(paths)}
+
+
+def resolve_locations(paths: Paths, target: str) -> list[Location]:
+    locations = discover_locations(paths)
+    if target.lower() == "all":
+        return locations
+
+    code = normalize_code(target)
+    for location in locations:
+        if location.code == code:
+            return [location]
+    available = ", ".join(location.code for location in locations) or "none"
+    raise SystemExit(f"unknown location '{target}'. Available locations: {available}")
+
+
+def pid_file(paths: Paths, location: Location) -> Path:
+    return paths.run_dir / f"{location.code}.pid"
+
+
+def data_root(paths: Paths, location: Location) -> Path:
+    return paths.data_dir / f"psiphon.{location.code}"
+
+
+def log_file(paths: Paths, location: Location) -> Path:
+    return paths.log_dir / f"psiphon.{location.code}.log"
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not value.isdigit():
+        return None
+    return int(value)
+
+
+def process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie is a dead child the parent has not reaped yet: kill(0) still
+    # succeeds for it, so a manager that spawned the tunnel would otherwise
+    # wait out the whole stop timeout and report a failure. Read the kernel
+    # state instead; comm (field 2) may contain spaces, so parse after ')'.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = stat[stat.rfind(")") + 1 :].split()
+    except OSError:
+        return True
+    return not (fields and fields[0] == "Z")
+
+
+def read_proc_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+
+
+def pid_matches_location(pid: int, paths: Paths, location: Location) -> bool:
+    cmdline = read_proc_cmdline(pid)
+    if not cmdline:
+        return False
+    return str(location.config_path) in cmdline and str(paths.psiphon_bin) in cmdline
+
+
+def pid_from_file(paths: Paths, location: Location) -> int | None:
+    pid = read_pid(pid_file(paths, location))
+    if pid is None or not process_alive(pid):
+        return None
+    if pid_matches_location(pid, paths, location):
+        return pid
+    return None
+
+
+def pgrep_by_config(paths: Paths, location: Location) -> list[int]:
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return []
+
+    pids: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid_matches_location(pid, paths, location):
+            pids.append(pid)
+    return sorted(pids)
+
+
+def running_pids(paths: Paths, location: Location) -> list[int]:
+    pids: list[int] = []
+    file_pid = pid_from_file(paths, location)
+    if file_pid is not None:
+        pids.append(file_pid)
+    for pid in pgrep_by_config(paths, location):
+        if pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def proc_cpu_ticks() -> int:
+    """Clock ticks per second, used to convert /proc stat times to seconds."""
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        return 100
+    return ticks if isinstance(ticks, int) and ticks > 0 else 100
+
+
+def proc_uptime_seconds() -> float | None:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_stat_fields(pid: int) -> list[str]:
+    """/proc/<pid>/stat fields after the (possibly space-containing) comm."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    # comm is wrapped in parentheses and may itself contain spaces or parens.
+    close = raw.rfind(")")
+    if close == -1:
+        return []
+    return raw[close + 1:].split()
+
+
+def proc_fallback_rows(pids: Sequence[int]) -> dict[int, ProcessInfo]:
+    """Build process rows from /proc when `ps -o` is unavailable or unusable.
+
+    Minimal containers and BusyBox ship a `ps` that does not support the
+    `-o pid=,pcpu=,...` format, so fall back to /proc directly. CPU percent,
+    RSS and elapsed time are derived the same way `ps` derives them, so the
+    status table stays populated instead of showing blank columns.
+    """
+    uptime = proc_uptime_seconds()
+    ticks = proc_cpu_ticks()
+    mem_total_kb = read_meminfo().get("MemTotal", 0)
+
+    rows: dict[int, ProcessInfo] = {}
+    for pid in pids:
+        # A pid can disappear between discovery and this read; skip it rather
+        # than reporting a phantom process with empty metrics.
+        if not Path(f"/proc/{pid}").exists():
+            continue
+
+        command = read_proc_cmdline(pid)
+
+        rss_kb = "-"
+        try:
+            status_text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            status_text = ""
+        for line in status_text.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    rss_kb = parts[1]
+                break
+
+        cpu = "-"
+        elapsed = "-"
+        fields = proc_stat_fields(pid)
+        # fields[0] is state (stat field 3), so utime/stime/starttime land at
+        # indices 11/12/19 (stat fields 14/15/22).
+        if len(fields) >= 20:
+            try:
+                utime = int(fields[11])
+                stime = int(fields[12])
+                starttime = int(fields[19])
+            except ValueError:
+                pass
+            else:
+                if uptime is not None and ticks > 0:
+                    elapsed_seconds = uptime - (starttime / ticks)
+                    if elapsed_seconds > 0:
+                        cpu = f"{(utime + stime) / ticks / elapsed_seconds * 100:.1f}"
+                        total_seconds = int(elapsed_seconds)
+                        days, rem = divmod(total_seconds, 86400)
+                        hours, rem = divmod(rem, 3600)
+                        minutes, seconds = divmod(rem, 60)
+                        if days:
+                            elapsed = f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}"
+                        else:
+                            elapsed = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+        mem = "-"
+        if mem_total_kb > 0 and rss_kb.isdigit():
+            mem = f"{int(rss_kb) / mem_total_kb * 100:.1f}"
+
+        rows[pid] = ProcessInfo(
+            pid=pid,
+            cpu=cpu,
+            mem=mem,
+            rss=rss_kb,
+            elapsed=elapsed,
+            command=command,
+        )
+    return rows
+
+
+def ps_rows(pids: Sequence[int]) -> dict[int, ProcessInfo]:
+    if not pids:
+        return {}
+    cmd = ["ps", "-o", "pid=,pcpu=,pmem=,rss=,etime=,args=", "-p", ",".join(str(pid) for pid in pids)]
+    try:
+        result = subprocess.run(cmd, check=False, text=True, capture_output=True)
+    except FileNotFoundError:
+        return proc_fallback_rows(pids)
+    if result.returncode not in (0, 1):
+        return proc_fallback_rows(pids)
+
+    rows: dict[int, ProcessInfo] = {}
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        command = parts[5] if len(parts) > 5 else ""
+        rows[pid] = ProcessInfo(
+            pid=pid,
+            cpu=parts[1],
+            mem=parts[2],
+            rss=parts[3],
+            elapsed=parts[4],
+            command=command,
+        )
+    # A BusyBox `ps` ignores -o and prints a different format; if nothing
+    # parsed, use /proc rather than reporting every process as missing.
+    if not rows:
+        return proc_fallback_rows(pids)
+    return rows
+
+
+def run_text(command: Sequence[str]) -> tuple[int, str, str]:
+    try:
+        result = subprocess.run(command, text=True, capture_output=True, check=False)
+    except FileNotFoundError:
+        return 127, "", f"{command[0]} not found"
+    return result.returncode, result.stdout, result.stderr
+
+
+def format_rss(kb: str) -> str:
+    if not kb.isdigit():
+        return "-"
+    value = int(kb)
+    if value >= 1024 * 1024:
+        return f"{value / 1024 / 1024:.1f}G"
+    if value >= 1024:
+        return f"{value / 1024:.1f}M"
+    return f"{value}K"
+
+
+def trim(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 3] + "..." if width > 3 else text[:width]
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def visible_len(text: object) -> int:
+    return len(ANSI_RE.sub("", str(text)))
+
+
+def pad_visible(text: object, width: int) -> str:
+    value = str(text)
+    return value + (" " * max(width - visible_len(value), 0))
+
+
+def table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    if not rows:
+        widths = [len(header) for header in headers]
+    else:
+        widths = [
+            max(visible_len(headers[index]), *(visible_len(row[index]) for row in rows))
+            for index in range(len(headers))
+        ]
+
+    header_line = "  ".join(pad_visible(header, widths[index]) for index, header in enumerate(headers))
+    sep_line = "  ".join("-" * width for width in widths)
+    row_lines = [
+        "  ".join(pad_visible(value, widths[index]) for index, value in enumerate(row))
+        for row in rows
+    ]
+    return "\n".join([Color.bold(header_line), sep_line, *row_lines])
+
+
+def server_status() -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    rows.append(("Host", socket.gethostname()))
+    rows.append(("User", getpass.getuser()))
+
+    try:
+        uptime_seconds = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        days = int(uptime_seconds // 86400)
+        hours = int((uptime_seconds % 86400) // 3600)
+        minutes = int((uptime_seconds % 3600) // 60)
+        if days:
+            uptime = f"{days}d {hours}h {minutes}m"
+        elif hours:
+            uptime = f"{hours}h {minutes}m"
+        else:
+            uptime = f"{minutes}m"
+        rows.append(("Uptime", uptime))
+    except OSError:
+        pass
+
+    if hasattr(os, "getloadavg"):
+        try:
+            load1, load5, load15 = os.getloadavg()
+            rows.append(("Load", f"{load1:.2f} {load5:.2f} {load15:.2f}"))
+        except OSError:
+            pass
+
+    mem_info = read_meminfo()
+    if mem_info:
+        total = mem_info.get("MemTotal", 0)
+        available = mem_info.get("MemAvailable", 0)
+        used = max(total - available, 0)
+        rows.append(("Memory", f"{bytes_human(used * 1024)} / {bytes_human(total * 1024)}"))
+
+    try:
+        usage = shutil.disk_usage("/")
+        rows.append(("Disk /", f"{bytes_human(usage.used)} / {bytes_human(usage.total)}"))
+    except OSError:
+        pass
+
+    return rows
+
+
+def read_meminfo() -> dict[str, int]:
+    try:
+        lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    values: dict[str, int] = {}
+    for line in lines:
+        key, _, rest = line.partition(":")
+        parts = rest.strip().split()
+        if parts and parts[0].isdigit():
+            values[key] = int(parts[0])
+    return values
+
+
+def bytes_human(value: int) -> str:
+    units = ["B", "K", "M", "G", "T"]
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(amount)}{unit}"
+            return f"{amount:.1f}{unit}"
+        amount /= 1024
+    return f"{amount:.1f}T"
+
+
+def speed_human(bytes_per_second: float) -> str:
+    if bytes_per_second <= 0:
+        return "-"
+    return f"{bytes_human(int(bytes_per_second))}/s"
+
+
+def can_connect(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def status_rows(paths: Paths, locations: Sequence[Location]) -> tuple[list[list[str]], float, float, int]:
+    all_pids: list[int] = []
+    location_pids: dict[str, list[int]] = {}
+    for location in locations:
+        pids = running_pids(paths, location)
+        location_pids[location.code] = pids
+        all_pids.extend(pids)
+
+    proc_info = ps_rows(all_pids)
+    rows: list[list[str]] = []
+    total_cpu = 0.0
+    total_mem = 0.0
+    running_count = 0
+
+    for location in locations:
+        pids = location_pids[location.code]
+        if not pids:
+            rows.append([
+                location.code,
+                Color.red("stopped"),
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                location.socks_port,
+                location.http_port,
+            ])
+            continue
+
+        for index, pid in enumerate(pids):
+            info = proc_info.get(pid)
+            cpu = info.cpu if info else "-"
+            mem = info.mem if info else "-"
+            rss = format_rss(info.rss) if info else "-"
+            elapsed = info.elapsed if info else "-"
+            try:
+                total_cpu += float(cpu)
+            except ValueError:
+                pass
+            try:
+                total_mem += float(mem)
+            except ValueError:
+                pass
+            running_count += 1
+            rows.append([
+                location.code if index == 0 else "",
+                Color.green("running"),
+                str(pid),
+                cpu,
+                mem,
+                rss,
+                elapsed,
+                location.socks_port if index == 0 else "",
+                location.http_port if index == 0 else "",
+            ])
+    return rows, total_cpu, total_mem, running_count
+
+
+def print_status(paths: Paths) -> int:
+    locations = discover_locations(paths)
+    print(Color.bold(Color.cyan("Dorgate Status")))
+    print()
+    print(table(["Metric", "Value"], server_status()))
+    print()
+
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+
+    rows, total_cpu, total_mem, running_count = status_rows(paths, locations)
+    print(table(["Loc", "State", "PID", "CPU%", "MEM%", "RSS", "Uptime", "SOCKS", "HTTP"], rows))
+    print()
+    state = Color.green(f"{running_count} running") if running_count else Color.yellow("0 running")
+    print(f"Psiphon processes: {state} | aggregate CPU {total_cpu:.1f}% | aggregate MEM {total_mem:.1f}%")
+    print(f"Logs: {Color.cyan(str(paths.log_dir))}")
+    return 0
+
+
+def collect_ports(locations: Sequence[Location]) -> list[tuple[str, str, int]]:
+    ports: list[tuple[str, str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for location in locations:
+        for kind, value in (("SOCKS", location.socks_port), ("HTTP", location.http_port)):
+            if not str(value).isdigit():
+                continue
+            port = int(value)
+            key = (kind, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            ports.append((location.code, kind, port))
+    return ports
+
+
+def parse_listening_ports() -> set[int]:
+    ports: set[int] = set()
+    code, stdout, _ = run_text(["ss", "-H", "-ltn"])
+    if code != 0:
+        code, stdout, _ = run_text(["netstat", "-ltn"])
+    if code != 0:
+        return ports
+    for line in stdout.splitlines():
+        for token in line.split():
+            if ":" not in token:
+                continue
+            port = token.rsplit(":", 1)[-1]
+            if port.isdigit():
+                ports.add(int(port))
+    return ports
+
+
+def read_ufw_status() -> tuple[str, str]:
+    code, stdout, stderr = run_text(["ufw", "status", "numbered"])
+    if code == 127:
+        return "missing", ""
+    text = stdout + "\n" + stderr
+    if "Status: inactive" in text:
+        return "inactive", text
+    if code == 0:
+        return "active", text
+    return "unknown", text
+
+
+def read_firewalld_state() -> tuple[str, set[int]]:
+    code, stdout, _ = run_text(["firewall-cmd", "--state"])
+    if code == 127:
+        return "missing", set()
+    if code != 0 or stdout.strip() != "running":
+        return "inactive", set()
+    code, stdout, _ = run_text(["firewall-cmd", "--list-ports"])
+    ports: set[int] = set()
+    if code == 0:
+        for token in stdout.split():
+            port, _, proto = token.partition("/")
+            if proto == "tcp" and port.isdigit():
+                ports.add(int(port))
+    return "active", ports
+
+
+def ufw_allows_port(ufw_state: str, ufw_text: str, port: int) -> str:
+    if ufw_state == "missing":
+        return "ufw n/a"
+    if ufw_state == "inactive":
+        return "ufw inactive"
+    if ufw_state != "active":
+        return "ufw unknown"
+
+    for line in ufw_text.splitlines():
+        if re.search(rf"\b{port}/tcp\b|\b{port}\b", line) and "ALLOW" in line.upper():
+            return "allowed"
+    return "not listed"
+
+
+def port_bind_status(port: int) -> str:
+    for host in ("127.0.0.1", "0.0.0.0"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        except OSError:
+            return "in use"
+        finally:
+            sock.close()
+    return "free"
+
+
+def firewall_recommendations(ports: Sequence[tuple[str, str, int]]) -> list[str]:
+    unique_ports = sorted({port for _, _, port in ports})
+    if not unique_ports:
+        return []
+    port_args = " ".join(f"{port}/tcp" for port in unique_ports)
+    socks_ports = sorted({port for _, kind, port in ports if kind == "SOCKS"})
+    http_ports = sorted({port for _, kind, port in ports if kind == "HTTP"})
+    ufw_examples = []
+    if socks_ports:
+        ufw_examples.append(f"sudo ufw allow from YOUR_IP to any port {socks_ports[0]}:{socks_ports[-1]} proto tcp")
+    if http_ports:
+        ufw_examples.append(f"sudo ufw allow from YOUR_IP to any port {http_ports[0]}:{http_ports[-1]} proto tcp")
+    return [
+        "If these proxies must be reachable from outside the server, allow only trusted source IPs.",
+        "UFW examples: " + " ; ".join(ufw_examples),
+        f"firewalld example: sudo firewall-cmd --permanent " + " ".join(f"--add-port={port}/tcp" for port in unique_ports),
+        f"Port list: {port_args}",
+    ]
+
+
+def command_firewall(paths: Paths) -> int:
+    locations = discover_locations(paths)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+
+    ports = collect_ports(locations)
+    listening = parse_listening_ports()
+    ufw_state, ufw_text = read_ufw_status()
+    firewalld_state, firewalld_ports = read_firewalld_state()
+
+    print(Color.bold(Color.cyan("Dorgate Firewall And Port Check")))
+    print()
+    print(table([
+        "Firewall",
+        "State",
+    ], [
+        ["ufw", ufw_state],
+        ["firewalld", firewalld_state],
+    ]))
+    print()
+
+    rows: list[list[str]] = []
+    for code, kind, port in ports:
+        listen_state = Color.green("listening") if port in listening else Color.yellow(port_bind_status(port))
+        ufw = ufw_allows_port(ufw_state, ufw_text, port)
+        if ufw == "allowed":
+            ufw = Color.green(ufw)
+        elif ufw == "not listed":
+            ufw = Color.yellow(ufw)
+
+        if firewalld_state == "active":
+            firewalld = Color.green("allowed") if port in firewalld_ports else Color.yellow("not listed")
+        else:
+            firewalld = f"firewalld {firewalld_state}"
+
+        rows.append([code, kind, str(port), listen_state, ufw, firewalld])
+
+    print(table(["Loc", "Type", "Port", "Local", "UFW", "firewalld"], rows))
+    print()
+    for line in firewall_recommendations(ports):
+        print(f"- {line}")
+    return 0
+
+
+def curl_probe(proxy_port: int, url: str, timeout: int) -> tuple[bool, str, str, float]:
+    curl = shutil.which("curl")
+    if not curl:
+        return False, "-", "-", 0.0
+
+    result = subprocess.run(
+        [
+            curl,
+            "-L",
+            "-sS",
+            "-o",
+            os.devnull,
+            "--connect-timeout",
+            str(min(timeout, 10)),
+            "--max-time",
+            str(timeout),
+            "--socks5-hostname",
+            f"127.0.0.1:{proxy_port}",
+            "-w",
+            "%{http_code}\t%{time_total}\t%{speed_download}",
+            url,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip().splitlines()
+        return False, "-", message[-1] if message else f"curl exit {result.returncode}", 0.0
+
+    parts = result.stdout.strip().split("\t")
+    if len(parts) != 3:
+        return False, "-", "bad curl output", 0.0
+
+    status, total_time, speed = parts
+    try:
+        latency_ms = f"{float(total_time) * 1000:.0f}"
+    except ValueError:
+        latency_ms = "-"
+    try:
+        speed_value = float(speed)
+    except ValueError:
+        speed_value = 0.0
+    ok = status.startswith(("2", "3"))
+    return ok, status, latency_ms, speed_value
+
+
+def test_location_once(
+    location: Location,
+    test_url: str,
+    speed_url: str,
+    timeout: int,
+    include_speed: bool,
+) -> dict:
+    """Run one ping/speed test and return a JSON-friendly result dict."""
+    result: dict = {
+        "code": location.code,
+        "socks": location.socks_port,
+        "ok": False,
+        "state": "invalid_port",
+        "http_code": None,
+        "latency_ms": None,
+        "speed_bps": None,
+        "speed_error": None,
+        "error": "invalid SOCKS port",
+    }
+    if not location.socks_port.isdigit():
+        return result
+
+    port = int(location.socks_port)
+    result["socks"] = str(port)
+    if not can_connect("127.0.0.1", port):
+        result["state"] = "not_listening"
+        result["error"] = "not listening"
+        return result
+
+    ok, status, latency_ms, _ = curl_probe(port, test_url, timeout)
+    result["http_code"] = status
+    result["latency_ms"] = int(latency_ms) if latency_ms.isdigit() else None
+    if not ok:
+        result["state"] = "test_failed"
+        result["error"] = f"test failed (HTTP {status})" if status not in {"", "-"} else "test failed"
+        return result
+
+    result["state"] = "ok"
+    result["ok"] = True
+    result["error"] = None
+    if include_speed:
+        speed_ok, speed_status, _, speed_value = curl_probe(port, speed_url, timeout)
+        if speed_ok:
+            result["speed_bps"] = speed_value
+        else:
+            result["speed_error"] = speed_status
+    return result
+
+
+def command_test(
+    paths: Paths,
+    target: str,
+    test_url: str,
+    speed_url: str,
+    timeout: int,
+    include_speed: bool,
+) -> int:
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+
+    if not shutil.which("curl"):
+        print_warning("curl is required for tunnel testing. Re-run the bootstrap installer or install curl.")
+        return 1
+
+    print(Color.bold(Color.cyan("Dorgate Ping And Speed Test")))
+    print(f"Ping URL:  {test_url}")
+    if include_speed:
+        print(f"Speed URL: {speed_url}")
+    print()
+
+    rows: list[list[str]] = []
+    failures = 0
+    for location in locations:
+        result = test_location_once(location, test_url, speed_url, timeout, include_speed)
+        code, socks = result["code"], result["socks"]
+        if result["state"] == "invalid_port":
+            rows.append([code, "-", "-", "-", "-", Color.red("invalid SOCKS port")])
+            failures += 1
+            continue
+        if result["state"] == "not_listening":
+            rows.append([code, socks, "-", "-", "-", Color.yellow("not listening")])
+            failures += 1
+            continue
+        if result["state"] == "test_failed":
+            latency_text = str(result["latency_ms"]) if result["latency_ms"] is not None else "-"
+            rows.append([code, socks, result["http_code"] or "-", "-", "-", Color.red(latency_text)])
+            failures += 1
+            continue
+
+        speed_text = "-"
+        if include_speed:
+            if result["speed_error"]:
+                speed_text = Color.red(result["speed_error"])
+                failures += 1
+            elif result["speed_bps"] is not None:
+                speed_text = speed_human(result["speed_bps"])
+
+        rows.append([code, socks, result["http_code"] or "-", f"{result['latency_ms']} ms", speed_text, Color.green("ok")])
+
+    print(table(["Loc", "SOCKS", "Code", "Ping", "Speed", "Result"], rows))
+    print()
+    print("Note: ping is HTTPS request latency through the SOCKS proxy, not ICMP ping.")
+    return 0 if failures == 0 else 1
+
+
+def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
+    ensure_dirs(paths)
+    pids = running_pids(paths, location)
+    if pids:
+        return False, f"{location.code}: already running (PID {', '.join(str(pid) for pid in pids)})"
+    standby_state = idle_state_load(paths).get(location.code)
+    if isinstance(standby_state, dict) and standby_state.get("standby"):
+        if idle_release_request(paths, location.code):
+            print(f"{location.code}: released watcher standby ports before start")
+        else:
+            print_warning(
+                f"{location.code} is in idle standby and the watcher could not "
+                f"be reached to free its ports; this tunnel may fail to bind "
+                f"them. Stop the watcher first: sudo {APP_NAME} autostart off"
+            )
+
+    if not paths.psiphon_bin.exists():
+        raise SystemExit(
+            f"Psiphon binary not found: {paths.psiphon_bin}\n"
+            f"Install everything with:\n  {ONE_LINE_INSTALL}"
+        )
+    if not os.access(paths.psiphon_bin, os.X_OK):
+        raise SystemExit(
+            f"Psiphon binary is not executable: {paths.psiphon_bin}\n"
+            f"Fix by running:\n  chmod +x {paths.psiphon_bin}\n"
+            f"or reinstall with:\n  {ONE_LINE_INSTALL}"
+        )
+
+    root = data_root(paths, location)
+    root.mkdir(parents=True, exist_ok=True)
+    log_path = log_file(paths, location)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    args = [
+        str(paths.psiphon_bin),
+        "-config",
+        str(location.config_path),
+        "-dataRootDirectory",
+        str(root),
+    ]
+    env = os.environ.copy()
+    env.update(go_runtime_env())
+    with log_path.open("ab", buffering=0) as log_handle:
+        process = subprocess.Popen(
+            args,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+
+    pid_file(paths, location).write_text(f"{process.pid}\n", encoding="utf-8")
+    return True, f"{location.code}: started PID {process.pid} | log {log_path}"
+
+
+def stop_pid(pid: int, timeout: float = 8.0) -> bool:
+    if not process_alive(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except PermissionError as exc:
+        raise SystemExit(f"permission denied stopping PID {pid}: {exc}") from exc
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not process_alive(pid):
+            return True
+        time.sleep(0.2)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    return not process_alive(pid)
+
+
+def stop_location(paths: Paths, location: Location) -> tuple[bool, str]:
+    pids = running_pids(paths, location)
+    if not pids:
+        pid_file(paths, location).unlink(missing_ok=True)
+        return False, f"{location.code}: already stopped"
+
+    stopped: list[int] = []
+    for pid in pids:
+        if stop_pid(pid):
+            stopped.append(pid)
+    pid_file(paths, location).unlink(missing_ok=True)
+    if stopped:
+        return True, f"{location.code}: stopped PID {', '.join(str(pid) for pid in stopped)}"
+    return False, f"{location.code}: no processes stopped"
+
+
+def restart_location(paths: Paths, location: Location) -> list[str]:
+    _, stop_message = stop_location(paths, location)
+    _, start_message = start_location(paths, location)
+    return [stop_message, start_message]
+
+
+def command_start(paths: Paths, target: str) -> int:
+    require_root("starting Psiphon instances")
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    changed = False
+    for location in locations:
+        started, message = start_location(paths, location)
+        print(message)
+        changed = started or changed
+    return 0 if changed or target.lower() != "all" else 0
+
+
+def command_stop(paths: Paths, target: str) -> int:
+    require_root("stopping Psiphon instances")
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    for location in locations:
+        _, message = stop_location(paths, location)
+        print(message)
+    return 0
+
+
+def command_restart(paths: Paths, target: str) -> int:
+    require_root("restarting Psiphon instances")
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    for location in locations:
+        for message in restart_location(paths, location):
+            print(message)
+    return 0
+
+
+def tail_file(path: Path, lines: int = 80) -> list[str]:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            block_size = 4096
+            data = b""
+            while end > 0 and data.count(b"\n") <= lines:
+                read_size = min(block_size, end)
+                end -= read_size
+                handle.seek(end)
+                data = handle.read(read_size) + data
+        return data.decode("utf-8", errors="replace").splitlines()[-lines:]
+    except FileNotFoundError:
+        raise SystemExit(f"log file does not exist yet: {path}")
+    except OSError as exc:
+        raise SystemExit(f"cannot read log file {path}: {exc}") from exc
+
+
+def follow_file(path: Path) -> None:
+    print(f"Following {path}. Press Ctrl-C to stop.")
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(0, os.SEEK_END)
+            while True:
+                line = handle.readline()
+                if line:
+                    print(line, end="")
+                else:
+                    time.sleep(0.5)
+    except KeyboardInterrupt:
+        print()
+    except FileNotFoundError:
+        raise SystemExit(f"log file does not exist yet: {path}")
+    except OSError as exc:
+        raise SystemExit(f"cannot follow log file {path}: {exc}") from exc
+
+
+def command_logs(paths: Paths, target: str, follow: bool, lines: int) -> int:
+    locations = resolve_locations(paths, target)
+    if len(locations) != 1:
+        raise SystemExit("logs command requires a single location, not all")
+    path = log_file(paths, locations[0])
+    if follow:
+        follow_file(path)
+        return 0
+    print(f"==> {path} <==")
+    for line in tail_file(path, lines=lines):
+        print(line)
+    return 0
+
+
+def sandbox_directives(read_write: list[Path]) -> list[str]:
+    """systemd sandboxing for root-run Dorgate units (defense in depth).
+
+    The tunnels only need their data/log/run directories writable plus
+    network access; everything else stays read-only. PrivateTmp must stay
+    off so a systemd-started tunnel shares the same /tmp/psiphon state as
+    CLI-started ones.
+    """
+    rw = " ".join(str(path) for path in sorted(set(str(p) for p in read_write)))
+    return [
+        "NoNewPrivileges=true",
+        "ProtectSystem=strict",
+        "ProtectHome=true",
+        "PrivateTmp=false",
+        f"ReadWritePaths={rw}",
+        "RestrictSUIDSGID=true",
+        "ProtectKernelTunables=true",
+        "ProtectControlGroups=true",
+        "ProtectKernelModules=true",
+        "LockPersonality=true",
+        "MemoryDenyWriteExecute=true",
+    ]
+
+
+def service_unit(paths: Paths) -> str:
+    environment_lines = [
+        f'Environment="DORGATE_BIN={paths.psiphon_bin}"',
+        f'Environment="DORGATE_CONF_DIR={paths.conf_dir}"',
+        f'Environment="DORGATE_DATA_DIR={paths.data_dir}"',
+        f'Environment="DORGATE_LOG_DIR={paths.log_dir}"',
+        f'Environment="DORGATE_RUN_DIR={paths.run_dir}"',
+    ]
+    # Forward the opt-in Go tuning and the idle watcher settings so
+    # autostarted tunnels behave like manually started ones. Emit DORGATE_*
+    # so the manager applies its normal precedence (explicit override wins)
+    # rather than relying on inheritance.
+    for source in ("DORGATE_GOGC", "DORGATE_GOMEMLIMIT", "DORGATE_AUTO_IDLE", "DORGATE_IDLE_POLL_SECONDS"):
+        value = os.environ.get(source, "").strip()
+        if value:
+            environment_lines.append(f'Environment="{source}={value}"')
+    # With an idle timeout configured, boot into the watcher instead of
+    # `start all`: it brings AUTO up, parks stub listeners on the other
+    # locations, and stops tunnels after the quiet period. The watcher runs
+    # in the foreground, so the unit cannot be Type=oneshot; a oneshot unit
+    # would kill it once TimeoutStartSec elapsed.
+    exec_start = f"{paths.command_path} start all"
+    type_lines = ["Type=oneshot", "RemainAfterExit=yes"]
+    if idle_minutes_from_env() > 0:
+        exec_start = f"{paths.command_path} watcher run"
+        type_lines = ["Type=simple"]
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=Dorgate multi-location manager",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            *type_lines,
+            *environment_lines,
+            *sandbox_directives([paths.data_dir, paths.log_dir, paths.run_dir]),
+            f"ExecStart={exec_start}",
+            f"ExecStop={paths.command_path} stop all",
+            "TimeoutStartSec=120",
+            "TimeoutStopSec=120",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+
+
+def systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["systemctl", *args], check=check, text=True, capture_output=True)
+
+
+def systemd_available() -> bool:
+    return shutil.which("systemctl") is not None and Path("/run/systemd/system").exists()
+
+
+def autostart_status(paths: Paths) -> tuple[bool, str]:
+    if not paths.service_path.exists():
+        return False, "service file missing"
+    if not systemd_available():
+        return False, "systemd unavailable"
+    result = systemctl("is-enabled", SERVICE_NAME)
+    state = result.stdout.strip() or result.stderr.strip() or "unknown"
+    return result.returncode == 0, state
+
+
+def autostart_on(paths: Paths) -> int:
+    require_root("enabling autostart")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    paths.service_path.write_text(service_unit(paths), encoding="utf-8")
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    result = systemctl("enable", SERVICE_NAME)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"systemctl enable {SERVICE_NAME} failed")
+    print(f"autostart enabled: {paths.service_path}")
+    minutes = idle_minutes_from_env()
+    if minutes > 0:
+        print(f"boot mode: idle watcher, tunnels stop after {minutes}m unused")
+    return 0
+
+
+def autostart_off(paths: Paths) -> int:
+    require_root("disabling autostart")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    systemctl("disable", SERVICE_NAME)
+    if paths.service_path.exists():
+        paths.service_path.unlink()
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    print("autostart disabled")
+    return 0
+
+
+def command_autostart(paths: Paths, action: str) -> int:
+    action = action.lower()
+    if action == "status":
+        enabled, state = autostart_status(paths)
+        label = Color.green("enabled") if enabled else Color.red("disabled")
+        print(f"autostart: {label} ({state})")
+        print(f"service: {paths.service_path}")
+        return 0
+    if action == "on":
+        return autostart_on(paths)
+    if action == "off":
+        return autostart_off(paths)
+    if action == "toggle":
+        enabled, _ = autostart_status(paths)
+        return autostart_off(paths) if enabled else autostart_on(paths)
+    raise SystemExit(f"unknown autostart action: {action}")
+
+
+def doctor_checks(paths: Paths) -> list[tuple[str, bool, str]]:
+    """Doctor checks as (label, ok, detail) rows, shared by CLI and API."""
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("Python", sys.version_info >= (3, 8), sys.version.split()[0]))
+    checks.append(("Psiphon binary exists", paths.psiphon_bin.exists(), str(paths.psiphon_bin)))
+    checks.append(("Psiphon binary executable", os.access(paths.psiphon_bin, os.X_OK), str(paths.psiphon_bin)))
+    checks.append(("Config directory exists", paths.conf_dir.is_dir(), str(paths.conf_dir)))
+    locations = discover_locations(paths)
+    checks.append(("Config files found", bool(locations), str(len(locations))))
+    checks.append(("curl available", shutil.which("curl") is not None, shutil.which("curl") or "missing"))
+    checks.append(("systemctl available", shutil.which("systemctl") is not None, shutil.which("systemctl") or "missing"))
+    checks.append(("systemd running", systemd_available(), "/run/systemd/system"))
+    return checks
+
+
+def doctor(paths: Paths) -> int:
+    failures = 0
+    print(Color.bold(Color.cyan(f"Dorgate Doctor  v{VERSION}")))
+    checks = doctor_checks(paths)
+    locations = discover_locations(paths)
+
+    for label, ok, detail in checks:
+        state = Color.green("OK") if ok else Color.red("FAIL")
+        print(f"{pad_visible(state, 8)}  {label:<28} {detail}")
+        if not ok and label not in {"systemctl available", "systemd running"}:
+            failures += 1
+
+    if locations:
+        print()
+        rows = [[loc.code, location_kind(loc), loc.socks_port, loc.http_port, str(loc.config_path)] for loc in locations]
+        print(table(["Loc", "Type", "SOCKS", "HTTP", "Config"], rows))
+    if failures:
+        print()
+        print_warning(f"Run the bootstrap installer if this is a fresh server:\n  {ONE_LINE_INSTALL}")
+    return 0 if failures == 0 else 1
+
+
+def clear_screen() -> None:
+    if sys.stdout.isatty():
+        os.system("clear")
+
+
+def prompt_location(paths: Paths) -> Location | None:
+    locations = discover_locations(paths)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return None
+
+    print(table(["#", "Loc", "Type", "SOCKS", "HTTP"], [[str(i + 1), loc.code, location_kind(loc), loc.socks_port, loc.http_port] for i, loc in enumerate(locations)]))
+    value = input("Location number/code: ").strip()
+    if not value:
+        return None
+    if value.isdigit():
+        index = int(value) - 1
+        if 0 <= index < len(locations):
+            return locations[index]
+    code = normalize_code(value)
+    for location in locations:
+        if location.code == code:
+            return location
+    print_error(f"unknown location: {value}")
+    return None
+
+
+def pause() -> None:
+    try:
+        input("\nPress Enter to continue...")
+    except EOFError:
+        pass
+
+
+def menu_header(paths: Paths) -> None:
+    enabled, state = autostart_status(paths)
+    autostart = Color.green("on") if enabled else Color.yellow(f"off ({state})")
+    locations = discover_locations(paths)
+    _, total_cpu, total_mem, running_count = status_rows(paths, locations) if locations else ([], 0.0, 0.0, 0)
+    status = Color.green(f"{running_count} running") if running_count else Color.yellow("0 running")
+    print(Color.bold(Color.cyan(f"Dorgate Terminal Panel  v{VERSION}")))
+    print(f"Status:  {status} | CPU {total_cpu:.1f}% | MEM {total_mem:.1f}%")
+    print(f"Configs: {Color.cyan(str(paths.conf_dir))}")
+    print(f"Logs:    {Color.cyan(str(paths.log_dir))}")
+    print(f"Auto:    {autostart}")
+    print(f"Default: AUTO uses SOCKS 127.0.0.1:1080 and HTTP 127.0.0.1:8080")
+    print()
+
+
+def interactive(paths: Paths) -> int:
+    while True:
+        clear_screen()
+        menu_header(paths)
+        print(f"{Color.cyan('1)')} Full status")
+        print(f"{Color.cyan('2)')} Start AUTO location")
+        print(f"{Color.cyan('3)')} Start location")
+        print(f"{Color.cyan('4)')} Stop location")
+        print(f"{Color.cyan('5)')} Start all")
+        print(f"{Color.cyan('6)')} Stop all")
+        print(f"{Color.cyan('7)')} Restart location")
+        print(f"{Color.cyan('8)')} Tail location log")
+        print(f"{Color.cyan('9)')} Toggle autostart")
+        print(f"{Color.cyan('p)')} Change location port")
+        print(f"{Color.cyan('A)')} API server (status / start / stop)")
+        print(f"{Color.cyan('f)')} Firewall / open ports check")
+        print(f"{Color.cyan('t)')} Ping / speed test")
+        print(f"{Color.cyan('d)')} Doctor")
+        print(f"{Color.cyan('i)')} Idle watcher status (auto-stop unused tunnels)")
+        print(f"{Color.cyan('u)')} Update Dorgate")
+        print(f"{Color.cyan('x)')} Uninstall Dorgate")
+        print(f"{Color.cyan('0)')} Exit")
+        choice = input("\nSelect: ").strip().lower()
+
+        try:
+            if choice in {"0", "q", "quit", "exit"}:
+                return 0
+            if choice == "1":
+                clear_screen()
+                print_status(paths)
+                pause()
+            elif choice == "2":
+                command_start(paths, "AUTO")
+                pause()
+            elif choice == "3":
+                location = prompt_location(paths)
+                if location:
+                    command_start(paths, location.code)
+                pause()
+            elif choice == "4":
+                location = prompt_location(paths)
+                if location:
+                    command_stop(paths, location.code)
+                pause()
+            elif choice == "5":
+                command_start(paths, "all")
+                pause()
+            elif choice == "6":
+                command_stop(paths, "all")
+                pause()
+            elif choice == "7":
+                location = prompt_location(paths)
+                if location:
+                    command_restart(paths, location.code)
+                pause()
+            elif choice == "8":
+                location = prompt_location(paths)
+                if location:
+                    command_logs(paths, location.code, follow=True, lines=80)
+                pause()
+            elif choice == "9":
+                command_autostart(paths, "toggle")
+                pause()
+            elif choice == "p":
+                require_root("changing location ports")
+                prompt_port_change(paths)
+                pause()
+            elif choice == "a":
+                clear_screen()
+                command_api_status(paths)
+                print()
+                if paths.api_service_path.exists():
+                    answer = input("Disable and remove the API service? [y/N]: ").strip().lower()
+                    if answer in {"y", "yes"}:
+                        command_api_stop(paths)
+                else:
+                    answer = input("Install and start the API service (systemd)? [y/N]: ").strip().lower()
+                    if answer in {"y", "yes"}:
+                        command_api_start(paths, DEFAULT_API_HOST, DEFAULT_API_PORT)
+                pause()
+            elif choice == "f":
+                clear_screen()
+                command_firewall(paths)
+                pause()
+            elif choice == "t":
+                clear_screen()
+                command_test(paths, "all", DEFAULT_TEST_URL, DEFAULT_SPEED_URL, 20, True)
+                pause()
+            elif choice == "d":
+                clear_screen()
+                doctor(paths)
+                pause()
+            elif choice == "i":
+                clear_screen()
+                command_watch(paths, "status", None)
+                pause()
+            elif choice == "u":
+                clear_screen()
+                require_root("updating Dorgate")
+                command_update(paths, False, False)
+                pause()
+            elif choice == "x":
+                clear_screen()
+                require_root("uninstalling Dorgate")
+                if command_uninstall(paths, purge=False, assume_yes=False) == 0:
+                    print("\nExiting panel.")
+                    return 0
+                pause()
+            else:
+                print_error("invalid menu selection")
+                pause()
+        except SystemExit as exc:
+            if str(exc):
+                print_error(str(exc))
+            pause()
+        except KeyboardInterrupt:
+            print()
+            pause()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Manage multi-location Psiphon tunnels.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent(
+            """
+            Examples:
+              dorgate
+              sudo dorgate start US
+              sudo dorgate stop all
+              dorgate status
+              dorgate logs US -f
+              sudo dorgate port US --socks 1201 --http 8201
+              sudo dorgate update
+              sudo dorgate uninstall
+              sudo dorgate autostart toggle
+              sudo dorgate api start
+              dorgate api status
+              sudo DORGATE_AUTO_IDLE=30 dorgate autostart on
+              dorgate watcher status
+            """
+        ).strip(),
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("status", help="show full server and Psiphon status")
+
+    start = subparsers.add_parser("start", help="start one location or all")
+    start.add_argument("target", help="location code or all")
+
+    stop = subparsers.add_parser("stop", help="stop one location or all")
+    stop.add_argument("target", help="location code or all")
+
+    restart = subparsers.add_parser("restart", help="restart one location or all")
+    restart.add_argument("target", help="location code or all")
+
+    logs = subparsers.add_parser("logs", help="show or follow one location log")
+    logs.add_argument("target", help="location code")
+    logs.add_argument("-f", "--follow", action="store_true", help="follow appended log output")
+    logs.add_argument("-n", "--lines", type=int, default=80, help="number of lines to show")
+
+    autostart = subparsers.add_parser("autostart", help="manage systemd autostart")
+    autostart.add_argument("action", choices=["status", "on", "off", "toggle"], help="autostart action")
+
+    test = subparsers.add_parser("test", help="test tunnel latency and download speed through SOCKS proxies")
+    test.add_argument("target", nargs="?", default="all", help="location code or all")
+    test.add_argument("--url", default=os.environ.get("DORGATE_TEST_URL", DEFAULT_TEST_URL), help="URL for latency test")
+    test.add_argument("--speed-url", default=os.environ.get("DORGATE_SPEED_URL", DEFAULT_SPEED_URL), help="URL for speed test")
+    test.add_argument("--timeout", type=int, default=20, help="curl timeout per request")
+    test.add_argument("--no-speed", action="store_true", help="only test latency/connectivity")
+
+    speed = subparsers.add_parser("speed", help="alias for test")
+    speed.add_argument("target", nargs="?", default="all", help="location code or all")
+    speed.add_argument("--url", default=os.environ.get("DORGATE_TEST_URL", DEFAULT_TEST_URL), help="URL for latency test")
+    speed.add_argument("--speed-url", default=os.environ.get("DORGATE_SPEED_URL", DEFAULT_SPEED_URL), help="URL for speed test")
+    speed.add_argument("--timeout", type=int, default=20, help="curl timeout per request")
+    speed.add_argument("--no-speed", action="store_true", help="only test latency/connectivity")
+
+    port = subparsers.add_parser("port", help="change the SOCKS and/or HTTP port for one location")
+    port.add_argument("target", help="location code, e.g. US")
+    port.add_argument("--socks", type=int, default=None, help="new SOCKS proxy port")
+    port.add_argument("--http", type=int, default=None, help="new HTTP proxy port")
+
+    api = subparsers.add_parser("api", help="manage the HTTP API server")
+    api_sub = api.add_subparsers(dest="api_command")
+
+    api_serve = api_sub.add_parser("serve", help="run the API server in the foreground (Ctrl-C to stop)")
+    api_serve.add_argument("--host", default=os.environ.get("DORGATE_API_HOST", DEFAULT_API_HOST), help="bind address (default: loopback only)")
+    api_serve.add_argument("--port", type=int, default=int(os.environ.get("DORGATE_API_PORT", DEFAULT_API_PORT)), help="port to listen on")
+
+    api_start = api_sub.add_parser("start", help="install and start the API as a systemd service (root)")
+    api_start.add_argument("--host", default=os.environ.get("DORGATE_API_HOST", DEFAULT_API_HOST), help="bind address (default: loopback only)")
+    api_start.add_argument("--port", type=int, default=int(os.environ.get("DORGATE_API_PORT", DEFAULT_API_PORT)), help="port to listen on")
+
+    api_sub.add_parser("stop", help="stop and remove the API service (root)")
+    api_sub.add_parser("restart", help="restart the API service (root)")
+    api_sub.add_parser("status", help="show API service status")
+
+    update = subparsers.add_parser("update", help="update Dorgate in place without disrupting running tunnels")
+    update.add_argument("--force-psiphon", action="store_true", help="also re-download the Psiphon core binary")
+    update.add_argument("--force-configs", action="store_true", help="overwrite existing configs (resets customized ports)")
+
+    uninstall = subparsers.add_parser("uninstall", help="remove Dorgate from this system")
+    uninstall.add_argument("--purge", action="store_true", help="also delete configs and the Psiphon core binary")
+    uninstall.add_argument("-y", "--yes", action="store_true", help="do not prompt for confirmation")
+
+    watcher = subparsers.add_parser("watcher", help="wake-on-connect idle watcher for unused tunnels")
+    watcher.set_defaults(watcher_command="status", auto_idle=None)
+    watcher_sub = watcher.add_subparsers(dest="watcher_command")
+    watcher_run = watcher_sub.add_parser("run", help="run the watcher in the foreground (used by systemd)")
+    watcher_run.add_argument(
+        "--auto-idle",
+        type=int,
+        default=None,
+        metavar="MINUTES",
+        help="stop tunnels unused this many minutes (default: DORGATE_AUTO_IDLE)",
+    )
+    watcher_sub.add_parser("status", help="show watcher state and per-location idle info")
+
+    subparsers.add_parser("doctor", help="check host prerequisites and configuration")
+    subparsers.add_parser("firewall", help="check configured ports against local listeners and common firewalls")
+    subparsers.add_parser("ports", help="alias for firewall")
+    subparsers.add_parser("locations", help="list discovered locations")
+    subparsers.add_parser("version", help="show the Dorgate version")
+    return parser
+
+
+def command_locations(paths: Paths) -> int:
+    locations = discover_locations(paths)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    rows = [[loc.code, location_kind(loc), loc.socks_port, loc.http_port, str(loc.config_path)] for loc in locations]
+    print(table(["Loc", "Type", "SOCKS", "HTTP", "Config"], rows))
+    return 0
+
+
+def valid_port(value: int) -> bool:
+    return 1 <= value <= 65535
+
+
+def port_conflicts(
+    paths: Paths,
+    location: Location,
+    socks_port: int | None,
+    http_port: int | None,
+) -> list[str]:
+    """Return human-readable conflicts for the requested ports.
+
+    Checks the two new ports against each other and against every OTHER
+    location's SOCKS and HTTP ports so two locations never share a port.
+    """
+    problems: list[str] = []
+    new_socks = socks_port if socks_port is not None else (int(location.socks_port) if location.socks_port.isdigit() else None)
+    new_http = http_port if http_port is not None else (int(location.http_port) if location.http_port.isdigit() else None)
+
+    if new_socks is not None and new_http is not None and new_socks == new_http:
+        problems.append(f"SOCKS and HTTP cannot both use port {new_socks}")
+
+    for other in discover_locations(paths):
+        if other.code == location.code:
+            continue
+        used: dict[int, str] = {}
+        if other.socks_port.isdigit():
+            used[int(other.socks_port)] = f"{other.code} SOCKS"
+        if other.http_port.isdigit():
+            used[int(other.http_port)] = f"{other.code} HTTP"
+        for new_port, label in ((new_socks, "SOCKS"), (new_http, "HTTP")):
+            if new_port is not None and new_port in used:
+                problems.append(f"{label} port {new_port} already used by {used[new_port]}")
+    return problems
+
+
+def write_location_ports(
+    location: Location,
+    socks_port: int | None,
+    http_port: int | None,
+) -> None:
+    """Persist new port values to the location's JSON config, preserving key order."""
+    data = read_json_config(location.config_path)
+    if socks_port is not None:
+        data["LocalSocksProxyPort"] = socks_port
+    if http_port is not None:
+        data["LocalHttpProxyPort"] = http_port
+    # Atomic replace so a crash or full disk cannot leave a truncated config.
+    tmp_path = location.config_path.with_name(location.config_path.name + ".tmp")
+    try:
+        tmp_path.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        os.replace(tmp_path, location.config_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def port_change_result(
+    paths: Paths,
+    location: Location,
+    socks_port: int | None,
+    http_port: int | None,
+) -> tuple[bool, list[tuple[str, str]]]:
+    """Validate and apply a port change.
+
+    Returns (ok, events) where each event is (level, message) with level one of
+    "info", "warning", or "error". Shared by the CLI and the HTTP API.
+    """
+    events: list[tuple[str, str]] = []
+
+    def add(level: str, message: str) -> None:
+        events.append((level, message))
+
+    if socks_port is None and http_port is None:
+        add("error", "provide a new socks and/or http port")
+        return False, events
+
+    for label, value in (("SOCKS", socks_port), ("HTTP", http_port)):
+        if value is not None and not valid_port(value):
+            add("error", f"{label} port {value} is out of range (1-65535)")
+            return False, events
+        if value is not None and value < 1024:
+            add("warning", f"{label} port {value} is privileged (<1024); binding may need root")
+
+    problems = port_conflicts(paths, location, socks_port, http_port)
+    if problems:
+        for problem in problems:
+            add("error", problem)
+        return False, events
+
+    old_socks, old_http = location.socks_port, location.http_port
+    write_location_ports(location, socks_port, http_port)
+
+    new_socks = str(socks_port) if socks_port is not None else old_socks
+    new_http = str(http_port) if http_port is not None else old_http
+    add("info", f"{location.code}: SOCKS {old_socks} -> {new_socks} | HTTP {old_http} -> {new_http}")
+    add("info", f"Updated {location.config_path}")
+
+    if running_pids(paths, location):
+        add("warning", f"{location.code} is running; restart it to apply the new ports:")
+        add("info", f"  sudo {APP_NAME} restart {location.code}")
+    return True, events
+
+
+def apply_location_ports(
+    paths: Paths,
+    location: Location,
+    socks_port: int | None,
+    http_port: int | None,
+) -> int:
+    ok, events = port_change_result(paths, location, socks_port, http_port)
+    for level, message in events:
+        if level == "error":
+            print_error(message)
+        elif level == "warning":
+            print_warning(message)
+        else:
+            print(message)
+    return 0 if ok else 1
+
+
+def command_port(paths: Paths, target: str, socks_port: int | None, http_port: int | None) -> int:
+    locations = resolve_locations(paths, target)
+    if len(locations) != 1:
+        raise SystemExit("port command requires a single location code, not all")
+    return apply_location_ports(paths, locations[0], socks_port, http_port)
+
+
+def prompt_port_change(paths: Paths) -> None:
+    location = prompt_location(paths)
+    if not location:
+        return
+    print(f"\n{location.code} current ports: SOCKS {location.socks_port} | HTTP {location.http_port}")
+    print("Leave a field blank to keep its current value.")
+
+    def ask(label: str, current: str) -> int | None:
+        value = input(f"New {label} port [{current}]: ").strip()
+        if not value:
+            return None
+        if not value.isdigit():
+            print_error(f"{label} port must be a number")
+            raise ValueError(value)
+        return int(value)
+
+    try:
+        socks_port = ask("SOCKS", location.socks_port)
+        http_port = ask("HTTP", location.http_port)
+    except ValueError:
+        return
+    apply_location_ports(paths, location, socks_port, http_port)
+
+
+def command_version() -> int:
+    print(f"Dorgate {VERSION}")
+    print(f"source: {GITHUB_REPO}@{GITHUB_REF}")
+    return 0
+
+
+def command_update(paths: Paths, force_psiphon: bool, force_configs: bool) -> int:
+    """Update Dorgate in place by re-running the bootstrap installer.
+
+    This is intentionally non-destructive: the installer keeps existing location
+    configs (so customized ports survive), keeps the Psiphon core binary unless
+    --force-psiphon is given, and never stops running tunnels or changes the
+    autostart state. New location configs are simply added. When the idle
+    watcher is enabled and the service unit already exists, the unit file is
+    rewritten (enablement untouched) so the next reboot uses the current
+    ExecStart.
+    """
+    require_root("updating Dorgate")
+    if not shutil.which("curl"):
+        raise SystemExit("curl is required to update. Install curl and retry.")
+    if not shutil.which("bash"):
+        raise SystemExit("bash is required to update.")
+
+    print(Color.bold(Color.cyan("Dorgate Update")))
+    print(f"Installed version: {VERSION}")
+    print(f"Installer:         {INSTALLER_URL}")
+    print("Existing configs, customized ports, and running tunnels are preserved.")
+    print()
+
+    before = {loc.code for loc in discover_locations(paths)}
+
+    fd, tmp_installer = tempfile.mkstemp(prefix="dorgate-install-", suffix=".sh")
+    os.close(fd)
+    try:
+        code, out, err = run_text(
+            ["curl", "-fsSL", "--retry", "3", "--connect-timeout", "20", INSTALLER_URL, "-o", tmp_installer]
+        )
+        if code != 0:
+            detail = err.strip() or out.strip() or f"curl exit {code}"
+            raise SystemExit(f"failed to download installer from {INSTALLER_URL}: {detail}")
+
+        installer_args = ["bash", tmp_installer]
+        if force_psiphon:
+            installer_args.append("--force-psiphon")
+        if force_configs:
+            installer_args.append("--force-configs")
+
+        result = subprocess.run(installer_args, check=False)
+        if result.returncode != 0:
+            raise SystemExit(f"installer exited with code {result.returncode}")
+        # Refresh an existing watcher unit file so its ExecStart matches this
+        # version; `systemctl is-enabled` state is deliberately left alone.
+        if paths.service_path.exists() and idle_minutes_from_env() > 0:
+            enabled, _ = autostart_status(paths)
+            if enabled:
+                paths.service_path.write_text(service_unit(paths), encoding="utf-8")
+                systemctl("daemon-reload")
+                print("Refreshed the idle-watcher service unit.")
+    finally:
+        try:
+            os.unlink(tmp_installer)
+        except OSError:
+            pass
+
+    after = {loc.code for loc in discover_locations(paths)}
+    added = sorted(after - before)
+
+    print()
+    print(Color.green("Update complete."))
+    if added:
+        print(f"New locations added: {', '.join(added)}")
+        print(f"They are not started automatically. Start them when ready:")
+        print(f"  sudo {APP_NAME} start all")
+    print(f"Confirm the new version with: {APP_NAME} version")
+    return 0
+
+
+def uninstall_command_paths(paths: Paths) -> list[Path]:
+    """Every path the dorgate/kt commands may live at, de-duplicated."""
+    candidates: list[Path] = [Path(paths.command_path)]
+    for name in (APP_NAME, SHORT_NAME):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+        candidates.append(Path(f"/usr/local/bin/{name}"))
+        # The installer adds /usr/bin aliases so `sudo kt ...` also works on
+        # RHEL-family distros, whose sudo secure_path omits /usr/local/bin.
+        candidates.append(Path(f"/usr/bin/{name}"))
+
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for candidate in candidates:
+        key = str(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    return unique
+
+
+def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
+    require_root("uninstalling Dorgate")
+
+    psiphon_dir = paths.psiphon_bin.parent
+    print(Color.bold(Color.cyan("Dorgate Uninstall")))
+    print("This will:")
+    print("  - stop all running Psiphon locations")
+    print(f"  - disable and remove {SERVICE_NAME}")
+    print(f"  - disable and remove {API_SERVICE_NAME} (if installed)")
+    print(f"  - remove idle-watcher state under {paths.run_dir}")
+    print(f"  - remove the {APP_NAME} and {SHORT_NAME} commands")
+    print(f"  - remove runtime dirs: {paths.run_dir}, {paths.log_dir}, {paths.data_dir}")
+    if purge:
+        print(Color.yellow(f"  - PURGE configs ({paths.conf_dir}) and Psiphon binary ({paths.psiphon_bin})"))
+    else:
+        print(f"  - keep configs and Psiphon binary in {psiphon_dir}")
+    print()
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            raise SystemExit("refusing to uninstall without confirmation; re-run with --yes")
+        answer = input("Type 'yes' to continue: ").strip().lower()
+        if answer not in {"yes", "y"}:
+            print("Aborted.")
+            return 1
+
+    for location in discover_locations(paths):
+        try:
+            stop_location(paths, location)
+        except SystemExit as exc:
+            print_warning(str(exc))
+
+    if systemd_available():
+        systemctl("disable", SERVICE_NAME)
+    if paths.service_path.exists():
+        try:
+            paths.service_path.unlink()
+            print(f"removed {paths.service_path}")
+        except OSError as exc:
+            print_warning(f"could not remove {paths.service_path}: {exc}")
+    if systemd_available():
+        systemctl("disable", API_SERVICE_NAME)
+    if paths.api_service_path.exists():
+        try:
+            paths.api_service_path.unlink()
+            print(f"removed {paths.api_service_path}")
+        except OSError as exc:
+            print_warning(f"could not remove {paths.api_service_path}: {exc}")
+    if systemd_available():
+        systemctl("daemon-reload")
+
+    for command_file in uninstall_command_paths(paths):
+        try:
+            if command_file.exists() or command_file.is_symlink():
+                command_file.unlink()
+                print(f"removed {command_file}")
+        except OSError as exc:
+            print_warning(f"could not remove {command_file}: {exc}")
+
+    for directory in (paths.run_dir, paths.log_dir, paths.data_dir):
+        if directory.exists():
+            shutil.rmtree(directory, ignore_errors=True)
+            print(f"removed {directory}")
+
+    if purge:
+        if paths.conf_dir.exists():
+            shutil.rmtree(paths.conf_dir, ignore_errors=True)
+            print(f"removed {paths.conf_dir}")
+        # The API token is a credential on disk, so a purge must take it too —
+        # leaving it behind also keeps /etc/psiphon alive after the rmdir below.
+        if paths.api_token_file.exists():
+            try:
+                paths.api_token_file.unlink()
+                print(f"removed {paths.api_token_file}")
+            except OSError as exc:
+                print_warning(f"could not remove {paths.api_token_file}: {exc}")
+        if paths.psiphon_bin.exists():
+            try:
+                paths.psiphon_bin.unlink()
+                print(f"removed {paths.psiphon_bin}")
+            except OSError as exc:
+                print_warning(f"could not remove {paths.psiphon_bin}: {exc}")
+        try:
+            if psiphon_dir.exists() and not any(psiphon_dir.iterdir()):
+                psiphon_dir.rmdir()
+                print(f"removed {psiphon_dir}")
+        except OSError:
+            pass
+
+    print()
+    print(Color.green("Dorgate uninstalled."))
+    if not purge:
+        print(f"Configs and Psiphon binary were kept in {psiphon_dir}.")
+        print(f"Remove them too with: sudo rm -rf {psiphon_dir}")
+        if paths.api_token_file.exists():
+            print(f"The API token was kept: {paths.api_token_file} (delete it if no longer needed)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Idle standby (wake-on-connect)
+# ---------------------------------------------------------------------------
+# A Psiphon tunnel costs tens of MB of RSS even with zero traffic, so a server
+# running many locations pays for all of them around the clock. The watcher
+# flips that: while a location is unused, a few-KB stub inside this process
+# listens on its SOCKS/HTTP ports. The first incoming connection starts the
+# real tunnel, waits for its port, then splices the client through. Tunnels
+# quiet for DORGATE_AUTO_IDLE minutes are stopped again. AUTO never idles: it
+# stays up as the always-on fallback. Connections arriving while a tunnel is
+# starting are refused, so clients should retry; most SOCKS/HTTP stacks do.
+
+class IdleActivity:
+    """Handoff counters and last-traffic stamps shared across watcher threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, int] = {}
+        self._last_traffic: dict[str, float] = {}
+
+    def begin_handoff(self, code: str) -> None:
+        with self._lock:
+            self._pending[code] = self._pending.get(code, 0) + 1
+
+    def end_handoff(self, code: str) -> None:
+        with self._lock:
+            self._pending[code] = max(self._pending.get(code, 0) - 1, 0)
+
+    def pending(self, code: str) -> int:
+        with self._lock:
+            return self._pending.get(code, 0)
+
+    def touch(self, code: str) -> None:
+        with self._lock:
+            self._last_traffic[code] = time.time()
+
+    def last_traffic(self, code: str) -> float | None:
+        with self._lock:
+            return self._last_traffic.get(code)
+
+
+def idle_minutes_from_env() -> int:
+    """DORGATE_AUTO_IDLE minutes before an unused tunnel stops; <=0 disables."""
+    raw = os.environ.get("DORGATE_AUTO_IDLE", "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        print_warning(f"ignoring invalid DORGATE_AUTO_IDLE={raw!r}")
+        return 0
+
+
+def idle_poll_seconds_from_env() -> float:
+    raw = os.environ.get("DORGATE_IDLE_POLL_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_IDLE_POLL_SECONDS
+    except ValueError:
+        value = DEFAULT_IDLE_POLL_SECONDS
+    return max(value, IDLE_POLL_SECONDS_MIN)
+
+
+def idle_managed_location(location: Location) -> bool:
+    """AUTO stays up as the fallback; only fixed locations idle out."""
+    return location.code != "AUTO"
+
+
+def idle_state_path(paths: Paths) -> Path:
+    return paths.run_dir / IDLE_STANDBY_DIRNAME / "state.json"
+
+
+def idle_control_path(paths: Paths) -> Path:
+    return paths.run_dir / IDLE_STANDBY_DIRNAME / "control.sock"
+
+
+def idle_release_request(paths: Paths, code: str) -> bool:
+    """Ask a running watcher to free a standby location's ports.
+
+    Used before starting a tunnel outside the watcher: its stub listeners
+    hold the proxy ports, and the tunnel could not bind. Best effort: with no
+    watcher running there is nothing to release, so failure is not an error.
+    """
+    control = idle_control_path(paths)
+    if not control.exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(control))
+            sock.sendall(json.dumps({"action": "release", "code": code}).encode("utf-8") + b"\n")
+            reply = sock.recv(256).decode("utf-8", errors="replace")
+        return '"ok": true' in reply
+    except OSError:
+        return False
+
+
+def idle_state_load(paths: Paths) -> dict:
+    try:
+        data = json.loads(idle_state_path(paths).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# Watcher threads and the CLI can update the state file concurrently, so
+# every load/modify/save round-trip is serialized; the tmp file name is shared
+# and would otherwise race across writers.
+_idle_state_lock = threading.Lock()
+
+
+def idle_state_save(paths: Paths, state: dict) -> None:
+    path = idle_state_path(paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def idle_state_update(paths: Paths, code: str, **fields: object) -> None:
+    with _idle_state_lock:
+        state = idle_state_load(paths)
+        entry = state.get(code) if isinstance(state.get(code), dict) else {}
+        entry.update(fields)
+        state[code] = entry
+        idle_state_save(paths, state)
+
+
+def idle_location_json(paths: Paths, location: Location, minutes: int) -> dict:
+    """Idle-watcher view of one location, shared by the CLI and the HTTP API."""
+    state = idle_state_load(paths)
+    entry = state.get(location.code) if isinstance(state.get(location.code), dict) else {}
+    ready_at = entry.get("ready_at")
+    running = bool(running_pids(paths, location))
+    quiet = max(time.time() - float(ready_at), 0.0) if running and isinstance(ready_at, (int, float)) else None
+    return {
+        "enabled": minutes > 0,
+        "managed": minutes > 0 and idle_managed_location(location),
+        "standby": bool(entry.get("standby")),
+        "ready_at": ready_at,
+        "idled_out_at": entry.get("idled_out_at"),
+        "handoffs": entry.get("handoffs", 0),
+        "quiet_seconds_min": round(quiet, 1) if quiet is not None else None,
+        "idle_after_minutes": minutes,
+    }
+
+
+class IdleWatcher:
+    """Wakes tunnels on incoming connections and stops them when idle.
+
+    The stub listeners live inside this process: a stopped location costs a
+    listening socket plus one parked accept thread, not a whole tunnel. Each
+    stub serves a single connection, then frees the port for the tunnel it
+    starts; the poll loop rebinds stubs once the location goes idle again.
+    """
+
+    def __init__(self, paths: Paths, minutes: int, poll: float) -> None:
+        self.paths = paths
+        self.minutes = minutes
+        self.poll = poll
+        self.activity = IdleActivity()
+        self.stop_event = threading.Event()
+        self._observed_ready: dict[str, float] = {}
+        self._stub_sockets: dict[str, list[socket.socket]] = {}
+        self._lock = threading.Lock()
+        self._control_sock: socket.socket | None = None
+
+    # ---- stub listeners ----
+
+    def bind_stub(self, location: Location) -> bool:
+        """Listen on the location's proxy ports while its tunnel is stopped.
+
+        A port held by the tunnel itself or another process is skipped; the
+        poll loop retries later. Returns True when at least one port is bound.
+        """
+        with self._lock:
+            if location.code in self._stub_sockets:
+                return True
+        ports = [int(raw) for raw in (location.socks_port, location.http_port) if raw.isdigit()]
+        bound: list[socket.socket] = []
+        for port in ports:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                sock.listen(IDLE_STANDBY_BACKLOG)
+                sock.settimeout(0.5)
+            except OSError:
+                sock.close()
+                continue
+            bound.append(sock)
+            threading.Thread(target=self._accept_loop, args=(location, sock, port), daemon=True).start()
+        if not bound:
+            return False
+        with self._lock:
+            self._stub_sockets[location.code] = bound
+        idle_state_update(self.paths, location.code, standby=True)
+        return True
+
+    def _accept_loop(self, location: Location, sock: socket.socket, port: int) -> None:
+        while not self.stop_event.is_set():
+            try:
+                client, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return  # the socket was closed by the watcher
+            # Free every port for the tunnel, then hand this client off. The
+            # poll loop rebinds fresh stubs once the location goes idle again.
+            self._release_listeners(location.code)
+            idle_state_update(self.paths, location.code, standby=False)
+            threading.Thread(target=self._handoff, args=(location, client, port), daemon=True).start()
+            return
+
+    def _release_listeners(self, code: str) -> None:
+        with self._lock:
+            socks = self._stub_sockets.pop(code, [])
+        for sock in socks:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close_listeners(self) -> None:
+        with self._lock:
+            stubs = list(self._stub_sockets.values())
+            self._stub_sockets.clear()
+        for socks in stubs:
+            for sock in socks:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    # ---- handoff ----
+
+    def _handoff(self, location: Location, client: socket.socket, port: int) -> None:
+        self.activity.begin_handoff(location.code)
+        try:
+            started, _ = start_location(self.paths, location)
+            if started:
+                print(f"watcher: {location.code}: tunnel started for an incoming connection")
+            upstream = self._wait_for_port(port)
+            if upstream is None:
+                print_warning(
+                    f"watcher: {location.code}: tunnel did not open port {port} within "
+                    f"{IDLE_STARTUP_TIMEOUT_SECONDS:.0f}s; client dropped"
+                )
+                return
+            ready_at = time.time()
+            self._observed_ready[location.code] = ready_at
+            state = idle_state_load(self.paths).get(location.code)
+            count = state.get("handoffs") if isinstance(state, dict) else None
+            handoffs = int(count) + 1 if isinstance(count, int) else 1
+            idle_state_update(self.paths, location.code, ready_at=ready_at, handoffs=handoffs)
+            self.activity.touch(location.code)
+            idle_splice(location.code, client, upstream, self.activity)
+        except SystemExit as exc:
+            print_error(f"watcher: {location.code}: {exc}")
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            self.activity.end_handoff(location.code)
+
+    def _wait_for_port(self, port: int) -> socket.socket | None:
+        deadline = time.monotonic() + IDLE_STARTUP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            try:
+                return socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            except OSError:
+                time.sleep(0.3)
+        return None
+
+    # ---- control socket ----
+
+    def open_control(self) -> None:
+        """Serve release requests so tunnels can start outside the watcher."""
+        path = idle_control_path(self.paths)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        path.unlink(missing_ok=True)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(path))
+        sock.listen(4)
+        sock.settimeout(0.5)
+        self._control_sock = sock
+        threading.Thread(target=self._control_loop, daemon=True).start()
+
+    def _control_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = self._control_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                try:
+                    if not self._control_peer_allowed(conn):
+                        conn.sendall(b'{"ok": false, "error": "peer not allowed"}\n')
+                        continue
+                    line = conn.recv(256).decode("utf-8", errors="replace").strip()
+                    request = json.loads(line)
+                    code = str(request.get("code", ""))
+                    if request.get("action") != "release" or not code:
+                        conn.sendall(b'{"ok": false, "error": "bad request"}\n')
+                        continue
+                    self._release_listeners(code)
+                    state = idle_state_load(self.paths)
+                    if isinstance(state.get(code), dict):
+                        idle_state_update(self.paths, code, standby=False)
+                    conn.sendall(b'{"ok": true}\n')
+                except (OSError, ValueError):
+                    continue
+
+    def _control_peer_allowed(self, conn: socket.socket) -> bool:
+        """Only peers with our own uid may talk to the control socket.
+
+        The state dir is already 0700, this also rejects foreign peers whose
+        uid was obtained from the kernel rather than trusting the filesystem.
+        """
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", creds)
+        except (OSError, ValueError, AttributeError):
+            return False
+        return not hasattr(os, "geteuid") or uid == os.geteuid()
+
+    def close_control(self) -> None:
+        if self._control_sock is not None:
+            try:
+                self._control_sock.close()
+            except OSError:
+                pass
+            self._control_sock = None
+        idle_control_path(self.paths).unlink(missing_ok=True)
+
+    # ---- main loop ----
+
+    def run(self) -> None:
+        print(f"watcher: idle timeout {self.minutes}m, poll every {self.poll:.0f}s")
+        signal.signal(signal.SIGTERM, self._request_stop)
+        signal.signal(signal.SIGINT, self._request_stop)
+        self.open_control()
+        try:
+            while not self.stop_event.wait(self.poll):
+                self.cycle()
+        finally:
+            self.close_listeners()
+            self.close_control()
+            print("watcher: stopped; running tunnels were left untouched")
+
+    def _request_stop(self, signum: int, frame: object) -> None:
+        self.stop_event.set()
+
+    def _reap_children(self) -> None:
+        """Reap tunnels this watcher started; zombies would pile up otherwise.
+
+        Tunnels started outside the watcher were re-parented to init and are
+        not ours to reap; waitpid reports them via ChildProcessError/no-op.
+        """
+        if not hasattr(os, "waitpid"):
+            return
+        try:
+            while True:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+                if pid == 0:
+                    break
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
+
+    def cycle(self) -> None:
+        """One poll: keep AUTO up, bind stubs, stop tunnels idle too long."""
+        self._reap_children()
+        locations = discover_locations(self.paths)
+        if not locations:
+            return
+        idle_seconds = self.minutes * 60
+        now = time.time()
+        for location in locations:
+            if self.stop_event.is_set():
+                return
+            code = location.code
+            running = bool(running_pids(self.paths, location))
+            if running:
+                self._release_listeners(code)
+            if code == "AUTO":
+                # The fallback location stays up around the clock.
+                if not running:
+                    try:
+                        start_location(self.paths, location)
+                        print("watcher: AUTO: tunnel started")
+                    except SystemExit as exc:
+                        print_error(f"watcher: AUTO: {exc}")
+                continue
+            if not running:
+                if self.activity.pending(code) == 0:
+                    self.bind_stub(location)
+                continue
+            if self.activity.pending(code):
+                continue  # a handoff is still bringing the tunnel up
+            ready_at = self._observed_ready.get(code)
+            if ready_at is None:
+                # Started outside the watcher (manual start or before a
+                # restart): we never saw its handshake, so leave it running.
+                continue
+            last = self.activity.last_traffic(code) or ready_at
+            quiet_for = now - max(last, ready_at)
+            if quiet_for < idle_seconds:
+                continue
+            stopped, _ = stop_location(self.paths, location)
+            if stopped:
+                self._observed_ready.pop(code, None)
+                idle_state_update(self.paths, code, idled_out_at=now)
+                print(f"watcher: {code}: quiet for {quiet_for / 60:.0f}m, tunnel stopped")
+                self.bind_stub(location)
+
+
+def idle_splice(code: str, client: socket.socket, upstream: socket.socket, activity: IdleActivity) -> None:
+    """Move bytes both ways until one side closes; traffic keeps the tunnel awake."""
+
+    def pump(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while True:
+                data = source.recv(IDLE_SPLICE_CHUNK)
+                if not data:
+                    break
+                activity.touch(code)
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                sink.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    flows = [
+        threading.Thread(target=pump, args=(client, upstream), daemon=True),
+        threading.Thread(target=pump, args=(upstream, client), daemon=True),
+    ]
+    for flow in flows:
+        flow.start()
+    for flow in flows:
+        flow.join()
+    try:
+        client.close()
+    except OSError:
+        pass
+    try:
+        upstream.close()
+    except OSError:
+        pass
+
+
+def watcher_api_status(paths: Paths) -> dict:
+    """Idle-watcher summary for GET /api/watcher (no color codes)."""
+    minutes = idle_minutes_from_env()
+    return {
+        "ok": True,
+        "enabled": minutes > 0,
+        "idle_after_minutes": minutes,
+        "poll_seconds": idle_poll_seconds_from_env(),
+        "locations": [
+            {**location_json(paths, location), **idle_location_json(paths, location, minutes)}
+            for location in discover_locations(paths)
+        ],
+    }
+
+
+def watcher_print_status(paths: Paths) -> int:
+    minutes = idle_minutes_from_env()
+    if minutes <= 0:
+        print("idle watcher: disabled (set DORGATE_AUTO_IDLE=<minutes>, or pass --auto-idle)")
+        return 0
+    poll = idle_poll_seconds_from_env()
+    print(Color.bold(Color.cyan("Dorgate Idle Watcher")))
+    print()
+    print(f"Idle timeout: {minutes}m | poll every {poll:.0f}s | AUTO is always exempt")
+    print()
+    locations = discover_locations(paths)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    rows: list[list[str]] = []
+    for location in locations:
+        info = idle_location_json(paths, location, minutes)
+        running = bool(running_pids(paths, location))
+        tunnel = Color.green("running") if running else Color.red("stopped")
+        standby = Color.cyan("listening") if info["standby"] else "-"
+        ready = time.strftime("%H:%M", time.localtime(info["ready_at"])) if info["ready_at"] else "-"
+        quiet_min = info["quiet_seconds_min"]
+        quiet = f">= {quiet_min / 60:.0f}m" if isinstance(quiet_min, (int, float)) else "-"
+        rows.append([location.code, tunnel, standby, ready, quiet, str(info["handoffs"])])
+    print(table(["Loc", "Tunnel", "Standby", "Ready", "Quiet", "Handoffs"], rows))
+    print()
+    print(f"State file: {idle_state_path(paths)}")
+    return 0
+
+
+def command_watch(paths: Paths, mode: str, auto_idle: int | None) -> int:
+    if mode == "status":
+        return watcher_print_status(paths)
+    if auto_idle is not None:
+        os.environ["DORGATE_AUTO_IDLE"] = str(max(auto_idle, 0))
+    minutes = idle_minutes_from_env()
+    if minutes <= 0:
+        raise SystemExit("idle watcher is disabled; pass --auto-idle MINUTES or set DORGATE_AUTO_IDLE")
+    require_root("running the idle watcher")
+    IdleWatcher(paths, minutes, idle_poll_seconds_from_env()).run()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# HTTP API
+# ---------------------------------------------------------------------------
+
+
+def api_running_as_root() -> bool:
+    return not hasattr(os, "geteuid") or os.geteuid() == 0
+
+
+def ensure_api_token(paths: Paths, quiet: bool = False) -> str:
+    """Return the API token, creating the token file on first use.
+
+    DORGATE_API_TOKEN always wins over the token file, so operators can
+    rotate the token without touching disk.
+    """
+    env_token = os.environ.get("DORGATE_API_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    token = ""
+    try:
+        token = paths.api_token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+    if token:
+        return token
+
+    token = secrets.token_hex(24)
+    try:
+        paths.api_token_file.parent.mkdir(parents=True, exist_ok=True)
+        # Create with 0600 from the start: write_text + chmod leaves a
+        # world-readable window on multi-user hosts.
+        fd = os.open(paths.api_token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+    except OSError as exc:
+        raise SystemExit(f"cannot write API token file {paths.api_token_file}: {exc}") from exc
+    if not quiet:
+        print(f"Generated API token file: {paths.api_token_file}")
+    return token
+
+
+def api_resolve_locations(paths: Paths, target: str) -> tuple[list[Location], str | None]:
+    """Resolve a location target for the API: returns (locations, error)."""
+    locations = discover_locations(paths)
+    if target.lower() == "all":
+        return locations, None
+    code = normalize_code(target)
+    for location in locations:
+        if location.code == code:
+            return [location], None
+    available = ", ".join(location.code for location in locations) or "none"
+    return [], f"unknown location '{target}'. Available locations: {available}"
+
+
+def location_json(paths: Paths, location: Location) -> dict:
+    return {
+        "code": location.code,
+        "kind": location_kind(location),
+        "socks": int(location.socks_port) if location.socks_port.isdigit() else None,
+        "http": int(location.http_port) if location.http_port.isdigit() else None,
+        "config": str(location.config_path),
+        "log": str(log_file(paths, location)),
+    }
+
+
+API_ROOT_EXEMPT_CHECKS = {"systemctl available", "systemd running"}
+
+
+# Failed-auth throttle: the token is 192-bit random, but an operator may set a
+# weak DORGATE_API_TOKEN, and an externally bound API would otherwise accept
+# unbounded guessing. Per-source sliding window; successes clear the counter.
+AUTH_FAILURE_WINDOW_SECONDS = 60.0
+AUTH_FAILURE_LIMIT = 10
+_auth_failures: dict[str, list[float]] = {}
+_auth_failures_lock = threading.Lock()
+
+
+def record_auth_failure(peer: str) -> bool:
+    """Record a failed auth attempt for `peer`; True once it exceeds the limit."""
+    now = time.monotonic()
+    with _auth_failures_lock:
+        stamps = [t for t in _auth_failures.get(peer, []) if now - t < AUTH_FAILURE_WINDOW_SECONDS]
+        stamps.append(now)
+        _auth_failures[peer] = stamps
+        return len(stamps) > AUTH_FAILURE_LIMIT
+
+
+def clear_auth_failures(peer: str) -> None:
+    with _auth_failures_lock:
+        _auth_failures.pop(peer, None)
+
+
+def api_status(paths: Paths) -> dict:
+    """Full status as a JSON-friendly dict (no color codes)."""
+    locations = discover_locations(paths)
+    all_pids: list[int] = []
+    location_pids: dict[str, list[int]] = {}
+    for location in locations:
+        pids = running_pids(paths, location)
+        location_pids[location.code] = pids
+        all_pids.extend(pids)
+    proc_info = ps_rows(all_pids)
+
+    items: list[dict] = []
+    running_locations = 0
+    running_processes = 0
+    total_cpu = 0.0
+    total_mem = 0.0
+    for location in locations:
+        processes = []
+        location_pids_list = location_pids[location.code]
+        if location_pids_list:
+            running_locations += 1
+        for pid in location_pids_list:
+            info = proc_info.get(pid)
+            try:
+                cpu = float(info.cpu) if info else None
+            except ValueError:
+                cpu = None
+            try:
+                mem = float(info.mem) if info else None
+            except ValueError:
+                mem = None
+            rss_kb = int(info.rss) if info and info.rss.isdigit() else None
+            if cpu is not None:
+                total_cpu += cpu
+            if mem is not None:
+                total_mem += mem
+            running_processes += 1
+            processes.append(
+                {
+                    "pid": pid,
+                    "cpu_percent": cpu,
+                    "mem_percent": mem,
+                    "rss_kb": rss_kb,
+                    "rss_human": format_rss(info.rss) if info else None,
+                    "uptime": info.elapsed if info else None,
+                }
+            )
+        items.append(
+            {
+                **location_json(paths, location),
+                "state": "running" if location_pids_list else "stopped",
+                "idle": idle_location_json(paths, location, idle_minutes_from_env()),
+                "processes": processes,
+            }
+        )
+
+    return {
+        "ok": True,
+        "version": VERSION,
+        "server": dict(server_status()),
+        "locations_configured": len(locations),
+        "locations_running": running_locations,
+        "processes_running": running_processes,
+        "aggregate_cpu_percent": round(total_cpu, 1),
+        "aggregate_mem_percent": round(total_mem, 1),
+        "conf_dir": str(paths.conf_dir),
+        "log_dir": str(paths.log_dir),
+        "locations": items,
+    }
+
+
+def parse_body_port(data: dict, key: str) -> tuple[int | None, str | None]:
+    value = data.get(key)
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, f"'{key}' must be a port number"
+    if isinstance(value, int):
+        return value, None
+    if isinstance(value, str) and value.isdigit():
+        return int(value), None
+    return None, f"'{key}' must be a port number"
+
+
+class ApiRequestHandler(BaseHTTPRequestHandler):
+    """Minimal JSON HTTP API over the same core functions the CLI and TUI use."""
+
+    server_version = f"Dorgate/{VERSION}"
+    protocol_version = "HTTP/1.1"
+    paths: Paths | None = None
+    token: str = ""
+
+    # ---- plumbing ----
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        try:
+            message = fmt % args
+        except (TypeError, ValueError):
+            message = fmt
+        message = re.sub(r"([?&]token=)[^&\s\"]+", r"\1REDACTED", message)
+        sys.stderr.write(f"[api] {self.address_string()} {message}\n")
+
+    def send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def query_params(self) -> dict[str, list[str]]:
+        return parse_qs(urlparse(self.path).query)
+
+    def query_value(self, params: dict[str, list[str]], name: str, default: str) -> str:
+        values = params.get(name)
+        return values[0] if values else default
+
+    def authorized(self) -> bool:
+        expected = self.token
+        if not expected:
+            return False
+        header = self.headers.get("Authorization", "")
+        candidate = ""
+        if header.startswith("Bearer "):
+            candidate = header[len("Bearer "):].strip()
+        if not candidate:
+            candidate = self.headers.get("X-Api-Token", "").strip()
+        # Deliberately no query-parameter form: a token in the URL is
+        # world-readable via /proc/<pid>/cmdline and persists in shell
+        # history; headers keep it out of both.
+        if not candidate:
+            return False
+        return secrets.compare_digest(candidate, expected)
+
+    def read_body_json(self, limit: int = 64 * 1024) -> tuple[dict | None, str | None]:
+        """Read the request body. Returns (data, error); error "__sent__" means a response was already sent."""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            return None, "invalid Content-Length"
+        if length > limit:
+            self.send_json(413, {"ok": False, "error": f"request body too large (limit {limit} bytes)"})
+            return None, "__sent__"
+        if length <= 0:
+            return {}, None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, f"invalid JSON body: {exc}"
+        if not isinstance(data, dict):
+            return None, "JSON body must be an object"
+        return data, None
+
+    def require_paths(self) -> Paths:
+        if self.paths is None:
+            raise RuntimeError("API handler is not configured")
+        return self.paths
+
+    # ---- dispatch ----
+
+    def do_GET(self) -> None:
+        self.dispatch("GET")
+
+    def do_POST(self) -> None:
+        self.dispatch("POST")
+
+    def dispatch(self, method: str) -> None:
+        try:
+            peer = self.client_address[0]
+            if not self.authorized():
+                if record_auth_failure(peer):
+                    self.send_json(
+                        429,
+                        {"ok": False, "error": "too many failed authentication attempts; try again later"},
+                    )
+                    return
+                self.send_json(
+                    401,
+                    {"ok": False, "error": "unauthorized: send the API token as 'Authorization: Bearer <token>'"},
+                )
+                return
+            clear_auth_failures(peer)
+            parts = [part for part in urlparse(self.path).path.split("/") if part]
+            if method == "GET":
+                self.route_get(parts)
+            else:
+                self.route_post(parts)
+        except SystemExit as exc:
+            self.send_json(500, {"ok": False, "error": str(exc) or "command failed"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            self.send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def route_get(self, parts: list[str]) -> None:
+        paths = self.require_paths()
+        if not parts:
+            self.endpoint_index()
+        elif parts == ["api", "version"]:
+            self.send_json(200, {"ok": True, "version": VERSION, "source": f"{GITHUB_REPO}@{GITHUB_REF}"})
+        elif parts == ["api", "status"]:
+            self.send_json(200, api_status(paths))
+        elif parts == ["api", "locations"]:
+            locations = discover_locations(paths)
+            self.send_json(
+                200,
+                {"ok": True, "count": len(locations), "locations": [location_json(paths, loc) for loc in locations]},
+            )
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "logs":
+            self.endpoint_logs(parts[2])
+        elif parts == ["api", "autostart"]:
+            enabled, state = autostart_status(paths)
+            self.send_json(200, {"ok": True, "enabled": enabled, "state": state, "service": str(paths.service_path)})
+        elif parts == ["api", "watcher"]:
+            self.send_json(200, watcher_api_status(paths))
+        elif parts == ["api", "doctor"]:
+            self.endpoint_doctor()
+        else:
+            self.send_json(404, {"ok": False, "error": f"no such endpoint: GET /{'/'.join(parts)}"})
+
+    def route_post(self, parts: list[str]) -> None:
+        paths = self.require_paths()
+        if len(parts) == 3 and parts[0] == "api" and parts[1] in {"start", "stop", "restart"}:
+            self.endpoint_lifecycle(parts[1], parts[2])
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "test":
+            self.endpoint_test(parts[2])
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "autostart":
+            self.endpoint_autostart_action(parts[2])
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "port":
+            self.endpoint_port(parts[2])
+        else:
+            self.send_json(404, {"ok": False, "error": f"no such endpoint: POST /{'/'.join(parts)}"})
+
+    # ---- endpoints ----
+
+    def endpoint_index(self) -> None:
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "name": "Dorgate API",
+                "version": VERSION,
+                "auth": "Authorization: Bearer <token>",
+                "endpoints": {
+                    "GET /api/version": "show version",
+                    "GET /api/status": "full server and per-location status",
+                    "GET /api/locations": "list configured locations",
+                    "GET /api/logs/{LOC}?lines=100": "tail one location log",
+                    "GET /api/autostart": "show systemd autostart state",
+                    "GET /api/watcher": "show idle-watcher state and per-location idle info",
+                    "GET /api/doctor": "run doctor checks",
+                    "POST /api/start/{LOC|all}": "start locations",
+                    "POST /api/stop/{LOC|all}": "stop locations",
+                    "POST /api/restart/{LOC|all}": "restart locations",
+                    "POST /api/test/{LOC|all}?timeout=20&no_speed=0": "ping/speed test through SOCKS proxies",
+                    "POST /api/autostart/{on|off|toggle}": "change systemd autostart",
+                    "POST /api/port/{LOC}": "change ports: body {\"socks\": 1201, \"http\": 8201}",
+                },
+            },
+        )
+
+    def endpoint_logs(self, code: str) -> None:
+        paths = self.require_paths()
+        locations, error = api_resolve_locations(paths, code)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        if len(locations) != 1:
+            self.send_json(400, {"ok": False, "error": "logs requires a single location code, not all"})
+            return
+        location = locations[0]
+        params = self.query_params()
+        try:
+            lines = int(self.query_value(params, "lines", "100"))
+        except ValueError:
+            lines = 100
+        lines = max(1, min(lines, 2000))
+        log_path = log_file(paths, location)
+        try:
+            entries = tail_file(log_path, lines=lines)
+        except SystemExit as exc:
+            self.send_json(404, {"ok": False, "error": str(exc)})
+            return
+        self.send_json(200, {"ok": True, "code": location.code, "log": str(log_path), "lines": entries})
+
+    def endpoint_doctor(self) -> None:
+        paths = self.require_paths()
+        checks = doctor_checks(paths)
+        failures = sum(1 for label, ok, _ in checks if not ok and label not in API_ROOT_EXEMPT_CHECKS)
+        self.send_json(
+            200,
+            {
+                "ok": failures == 0,
+                "checks": [{"check": label, "ok": ok, "detail": detail} for label, ok, detail in checks],
+            },
+        )
+
+    def endpoint_lifecycle(self, action: str, target: str) -> None:
+        paths = self.require_paths()
+        locations, error = api_resolve_locations(paths, target)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        if not locations:
+            self.send_json(200, {"ok": False, "error": f"no configs found in {paths.conf_dir}"})
+            return
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"{action} requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        results = []
+        for location in locations:
+            if action == "restart":
+                messages = restart_location(paths, location)
+                results.append({"code": location.code, "action": "restart", "changed": True, "messages": messages})
+            elif action == "stop":
+                stopped, message = stop_location(paths, location)
+                results.append({"code": location.code, "action": "stop", "changed": stopped, "message": message})
+            else:
+                started, message = start_location(paths, location)
+                results.append({"code": location.code, "action": "start", "changed": started, "message": message})
+        self.send_json(200, {"ok": True, "results": results})
+
+    def endpoint_test(self, target: str) -> None:
+        paths = self.require_paths()
+        locations, error = api_resolve_locations(paths, target)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        if not locations:
+            self.send_json(200, {"ok": False, "error": f"no configs found in {paths.conf_dir}"})
+            return
+        if not shutil.which("curl"):
+            self.send_json(500, {"ok": False, "error": "curl is required for tunnel testing"})
+            return
+        params = self.query_params()
+        test_url = self.query_value(params, "url", DEFAULT_TEST_URL)
+        speed_url = self.query_value(params, "speed_url", DEFAULT_SPEED_URL)
+        try:
+            timeout = int(self.query_value(params, "timeout", "20"))
+        except ValueError:
+            timeout = 20
+        timeout = max(1, min(timeout, 120))
+        include_speed = self.query_value(params, "no_speed", "0").lower() not in {"1", "true", "yes"}
+        results = [test_location_once(location, test_url, speed_url, timeout, include_speed) for location in locations]
+        ok = all(result["ok"] for result in results) and not any(result["speed_error"] for result in results)
+        self.send_json(
+            200,
+            {
+                "ok": ok,
+                "test_url": test_url,
+                "speed_url": speed_url if include_speed else None,
+                "results": results,
+            },
+        )
+
+    def endpoint_autostart_action(self, action: str) -> None:
+        paths = self.require_paths()
+        if action not in {"on", "off", "toggle"}:
+            self.send_json(404, {"ok": False, "error": f"unknown autostart action: {action}"})
+            return
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"autostart {action} requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        command_autostart(paths, action)
+        enabled, state = autostart_status(paths)
+        self.send_json(200, {"ok": True, "action": action, "enabled": enabled, "state": state})
+
+    def endpoint_port(self, target: str) -> None:
+        paths = self.require_paths()
+        if target.lower() == "all":
+            self.send_json(400, {"ok": False, "error": "port requires a single location code, not all"})
+            return
+        locations, error = api_resolve_locations(paths, target)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"changing ports requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        body, body_error = self.read_body_json()
+        if body_error:
+            if body_error != "__sent__":
+                self.send_json(400, {"ok": False, "error": body_error})
+            return
+        socks_port, socks_error = parse_body_port(body or {}, "socks")
+        if socks_error:
+            self.send_json(400, {"ok": False, "error": socks_error})
+            return
+        http_port, http_error = parse_body_port(body or {}, "http")
+        if http_error:
+            self.send_json(400, {"ok": False, "error": http_error})
+            return
+        location = locations[0]
+        ok, events = port_change_result(paths, location, socks_port, http_port)
+        self.send_json(
+            200 if ok else 400,
+            {
+                "ok": ok,
+                "code": location.code,
+                "events": [{"level": level, "message": message} for level, message in events],
+            },
+        )
+
+
+def command_api_serve(paths: Paths, host: str, port: int) -> int:
+    """Run the API server in the foreground (Ctrl-C to stop)."""
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        print_warning(
+            f"API will listen on {host}:{port} and be reachable from the network. "
+            "Protect the token and only allow this port from trusted IPs!"
+        )
+    token = ensure_api_token(paths)
+    ApiRequestHandler.paths = paths
+    ApiRequestHandler.token = token
+    try:
+        server = ThreadingHTTPServer((host, port), ApiRequestHandler)
+    except OSError as exc:
+        raise SystemExit(f"cannot bind API server to {host}:{port}: {exc}") from exc
+
+    print(Color.bold(Color.cyan(f"Dorgate API  v{VERSION}")))
+    print(f"Listening: http://{host}:{port}")
+    if os.environ.get("DORGATE_API_TOKEN"):
+        print("Token:     from DORGATE_API_TOKEN environment")
+    else:
+        print(f"Token:     {paths.api_token_file}")
+    print("Auth:      Authorization: Bearer <token>")
+    print("Stop:      Ctrl-C")
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nAPI server stopped.")
+    finally:
+        server.server_close()
+    return 0
+
+
+def api_service_unit(paths: Paths, host: str, port: int) -> str:
+    environment_lines = [
+        f'Environment="DORGATE_BIN={paths.psiphon_bin}"',
+        f'Environment="DORGATE_CONF_DIR={paths.conf_dir}"',
+        f'Environment="DORGATE_DATA_DIR={paths.data_dir}"',
+        f'Environment="DORGATE_LOG_DIR={paths.log_dir}"',
+        f'Environment="DORGATE_RUN_DIR={paths.run_dir}"',
+        f'Environment="DORGATE_API_TOKEN_FILE={paths.api_token_file}"',
+    ]
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=Dorgate HTTP API server",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            "Type=simple",
+            *environment_lines,
+            # The API can write the token file, (de)install the tunnel unit,
+            # and spawn tunnels — so its writable set is broader than the
+            # tunnel unit's, but still bounded.
+            *sandbox_directives(
+                [
+                    paths.data_dir,
+                    paths.log_dir,
+                    paths.run_dir,
+                    paths.api_token_file.parent,
+                    paths.service_path.parent,
+                ]
+            ),
+            f"ExecStart={paths.command_path} api serve --host {host} --port {port}",
+            "Restart=on-failure",
+            "RestartSec=3",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+
+
+def command_api_start(paths: Paths, host: str, port: int) -> int:
+    require_root("starting the API service")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    ensure_api_token(paths)
+    paths.api_service_path.write_text(api_service_unit(paths, host, port), encoding="utf-8")
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    result = systemctl("enable", "--now", API_SERVICE_NAME)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"systemctl enable {API_SERVICE_NAME} failed")
+    print(f"API service started: {API_SERVICE_NAME}")
+    print(f"Listening: http://{host}:{port}")
+    print(f"Token file: {paths.api_token_file}  (view with: sudo cat {paths.api_token_file})")
+    print(f"Check it:   {APP_NAME} api status")
+    return 0
+
+
+def command_api_stop(paths: Paths) -> int:
+    require_root("stopping the API service")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    systemctl("disable", "--now", API_SERVICE_NAME)
+    if paths.api_service_path.exists():
+        paths.api_service_path.unlink()
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    print("API service stopped.")
+    return 0
+
+
+def command_api_restart(paths: Paths) -> int:
+    require_root("restarting the API service")
+    if not paths.api_service_path.exists():
+        raise SystemExit(f"API service is not installed. Start it with: sudo {APP_NAME} api start")
+    result = systemctl("restart", API_SERVICE_NAME)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"systemctl restart {API_SERVICE_NAME} failed")
+    print(f"API service restarted: {API_SERVICE_NAME}")
+    return 0
+
+
+def api_unit_host_port(paths: Paths) -> tuple[str | None, int | None]:
+    """Best-effort read of --host/--port from the installed API unit file."""
+    try:
+        text = paths.api_service_path.read_text(encoding="utf-8")
+    except OSError:
+        return None, None
+    for line in text.splitlines():
+        if line.startswith("ExecStart="):
+            host_match = re.search(r"--host (\S+)", line)
+            port_match = re.search(r"--port (\d+)", line)
+            host = host_match.group(1) if host_match else None
+            port = int(port_match.group(1)) if port_match else None
+            return host, port
+    return None, None
+
+
+def command_api_status(paths: Paths) -> int:
+    print(Color.bold(Color.cyan(f"Dorgate API  v{VERSION}")))
+    installed = paths.api_service_path.exists()
+    print(f"Service file: {paths.api_service_path} ({'installed' if installed else 'not installed'})")
+    host: str | None = None
+    port: int | None = None
+    if installed:
+        result = systemctl("is-active", API_SERVICE_NAME)
+        state = result.stdout.strip() or result.stderr.strip() or "unknown"
+        print(f"State:        {Color.green(state) if state == 'active' else Color.yellow(state)}")
+        result = systemctl("is-enabled", API_SERVICE_NAME)
+        enabled_state = result.stdout.strip() or result.stderr.strip() or "unknown"
+        print(f"Enabled:      {enabled_state}")
+        host, port = api_unit_host_port(paths)
+        if host and port:
+            print(f"URL:          http://{host}:{port}")
+    token_exists = paths.api_token_file.exists()
+    print(f"Token file:   {paths.api_token_file} ({'exists' if token_exists else 'not created'})")
+    print()
+    display_host = host or DEFAULT_API_HOST
+    display_port = port or DEFAULT_API_PORT
+    print("Test the API:")
+    print(f'  curl -s -H "Authorization: Bearer $(sudo cat {paths.api_token_file})" \\\n        http://{display_host}:{display_port}/api/version')
+    print(f"Foreground (no systemd): {APP_NAME} api serve")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    paths = build_paths()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command is None:
+            return interactive(paths)
+        if args.command == "status":
+            return print_status(paths)
+        if args.command == "start":
+            return command_start(paths, args.target)
+        if args.command == "stop":
+            return command_stop(paths, args.target)
+        if args.command == "restart":
+            return command_restart(paths, args.target)
+        if args.command == "logs":
+            return command_logs(paths, args.target, args.follow, max(args.lines, 1))
+        if args.command == "autostart":
+            return command_autostart(paths, args.action)
+        if args.command in {"test", "speed"}:
+            return command_test(paths, args.target, args.url, args.speed_url, max(args.timeout, 1), not args.no_speed)
+        if args.command == "port":
+            require_root("changing location ports")
+            return command_port(paths, args.target, args.socks, args.http)
+        if args.command == "api":
+            if args.api_command == "serve":
+                return command_api_serve(paths, args.host, args.port)
+            if args.api_command == "start":
+                return command_api_start(paths, args.host, args.port)
+            if args.api_command == "stop":
+                return command_api_stop(paths)
+            if args.api_command == "restart":
+                return command_api_restart(paths)
+            if args.api_command == "status":
+                return command_api_status(paths)
+            return command_api_status(paths)
+        if args.command == "update":
+            return command_update(paths, args.force_psiphon, args.force_configs)
+        if args.command == "uninstall":
+            return command_uninstall(paths, args.purge, args.yes)
+        if args.command == "watcher":
+            return command_watch(paths, args.watcher_command, args.auto_idle)
+        if args.command == "version":
+            return command_version()
+        if args.command == "doctor":
+            return doctor(paths)
+        if args.command in {"firewall", "ports"}:
+            return command_firewall(paths)
+        if args.command == "locations":
+            return command_locations(paths)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print_error(str(exc))
+        return 1
+
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
