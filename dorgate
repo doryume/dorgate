@@ -9,7 +9,10 @@ Designed for Ubuntu servers with only Python 3 standard library available.
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -28,10 +31,10 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Sequence
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 APP_NAME = "dorgate"
 SHORT_NAME = "kt"
 SERVICE_NAME = "dorgate.service"
@@ -1693,6 +1696,20 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("ports", help="alias for firewall")
     subparsers.add_parser("locations", help="list discovered locations")
     subparsers.add_parser("version", help="show the Dorgate version")
+
+    panel = subparsers.add_parser("panel", help="web panel: users with their own proxy config links")
+    panel_sub = panel.add_subparsers(dest="panel_command")
+    panel_serve = panel_sub.add_parser("serve", help="run the panel in the foreground (Ctrl-C to stop)")
+    panel_serve.add_argument("--host", default=os.environ.get("DORGATE_PANEL_HOST", DEFAULT_PANEL_HOST), help="bind address (default: all interfaces)")
+    panel_serve.add_argument("--port", type=int, default=int(os.environ.get("DORGATE_PANEL_PORT", DEFAULT_PANEL_PORT)), help="port to listen on")
+    panel_setup = panel_sub.add_parser("setup", help="install 3proxy + systemd service and start the panel (root)")
+    panel_setup.add_argument("--host", default=os.environ.get("DORGATE_PANEL_HOST", DEFAULT_PANEL_HOST), help="bind address")
+    panel_setup.add_argument("--port", type=int, default=int(os.environ.get("DORGATE_PANEL_PORT", DEFAULT_PANEL_PORT)), help="port to listen on")
+    panel_setup.add_argument("--domain", default=None, help="public hostname clients connect to (goes into config links)")
+    panel_setup.add_argument("--server-ip", default=None, help="public IP, used for links when no domain is given")
+    panel_setup.add_argument("--no-install", action="store_true", help="do not try to install 3proxy automatically")
+    panel_sub.add_parser("status", help="show panel users, proxy gateway and service state")
+    panel_sub.add_parser("stop", help="stop the panel service and the proxy gateway")
     return parser
 
 
@@ -3343,6 +3360,1452 @@ def command_api_status(paths: Paths) -> int:
     return 0
 
 
+
+# ---------------------------------------------------------------------------
+# Web panel: users with their own username/password, routed to a tunnel.
+#
+# Psiphon's local proxies have no authentication, so the panel puts a tiny
+# 3proxy in front of them: one SOCKS and one HTTP listener shared by all
+# users, each authenticated by username/password and chained to the SOCKS
+# (or HTTP) port of the tunnel they are allowed to use.
+# ---------------------------------------------------------------------------
+
+PANEL_SERVICE_NAME = "dorgate-panel.service"
+DEFAULT_PANEL_HOST = "0.0.0.0"
+DEFAULT_PANEL_PORT = 2098
+DEFAULT_PANEL_STATE_DIR = "/var/lib/dorgate-panel"
+DEFAULT_PANEL_3PROXY_BIN = "/usr/bin/3proxy"
+# Listener ports live well below the kernel's ephemeral range (32768+ on a
+# default Ubuntu, 10240+ where it is widened), so an outgoing connection can
+# never land on a port the panel is about to open.
+PANEL_SOCKS_LISTEN_PORT = 10000  # SOCKS listeners: 10000 .. 14999
+PANEL_HTTP_LISTEN_PORT = 15000  # HTTP listeners:  15000 .. 19999
+PANEL_PORT_SPAN = 5000
+PANEL_LISTEN_HOST = "0.0.0.0"
+PANEL_MAX_USERS = 500
+PANEL_SESSION_SECONDS = 12 * 3600
+PANEL_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
+PANEL_PASSWORD_MIN = 8
+PANEL_ADMIN_PASSWORD_MIN = 10
+PANEL_COOKIE_NAME = "dorgate_panel_session"
+
+
+@dataclass(frozen=True)
+class PanelPaths:
+    state_dir: Path
+    state_file: Path
+    secret_file: Path
+    proxy_bin: Path
+    proxy_cfg: Path
+    proxy_pid: Path
+    proxy_log_dir: Path
+    proxy_log: Path
+    public_host: str
+    server_ip: str
+    listen_host: str
+    socks_port: int
+    http_port: int
+
+
+def panel_paths() -> PanelPaths:
+    state_dir = Path(env_path("DORGATE_PANEL_DIR", DEFAULT_PANEL_STATE_DIR))
+    return PanelPaths(
+        state_dir=state_dir,
+        state_file=state_dir / "panel.json",
+        secret_file=state_dir / "secret.key",
+        proxy_bin=Path(env_path("DORGATE_3PROXY_BIN", DEFAULT_PANEL_3PROXY_BIN)),
+        proxy_cfg=state_dir / "3proxy.cfg",
+        proxy_pid=state_dir / "3proxy.pid",
+        proxy_log_dir=state_dir / "logs",
+        proxy_log=state_dir / "logs" / "3proxy.log",
+        public_host=os.environ.get("DORGATE_PUBLIC_HOST", "").strip(),
+        server_ip=os.environ.get("DORGATE_SERVER_IP", "").strip(),
+        listen_host=os.environ.get("DORGATE_PROXY_LISTEN", PANEL_LISTEN_HOST).strip() or PANEL_LISTEN_HOST,
+        socks_port=int(os.environ.get("DORGATE_PROXY_SOCKS_PORT", PANEL_SOCKS_LISTEN_PORT)),
+        http_port=int(os.environ.get("DORGATE_PROXY_HTTP_PORT", PANEL_HTTP_LISTEN_PORT)),
+    )
+
+
+def panel_now() -> float:
+    return time.time()
+
+
+# ---- password hashing ----
+
+
+def panel_password_hash(password: str, salt: str | None = None) -> str:
+    """PBKDF2-HMAC-SHA256, 200k rounds, as `salt$hash` (hex). For the admin."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000)
+    return f"{salt}${digest.hex()}"
+
+
+def panel_password_ok(password: str, stored: str) -> bool:
+    try:
+        salt, _ = stored.split("$", 1)
+    except ValueError:
+        return False
+    return hmac.compare_digest(panel_password_hash(password, salt), stored)
+
+
+def panel_seal(pp: PanelPaths, plaintext: str) -> str:
+    """Seal a proxy password with the panel secret (XOR keystream + HMAC).
+
+    The admin must be able to see the config link again later and 3proxy
+    needs the clear password in its config, so a recoverable copy is needed;
+    it is bound to this panel's secret file and useless anywhere else.
+    """
+    key = hashlib.sha256(("seal:" + panel_secret(pp)).encode("utf-8")).digest()
+    data = plaintext.encode("utf-8")
+    cipher = bytes(byte ^ key[index % len(key)] for index, byte in enumerate(data))
+    mac = hmac.new(key, cipher, hashlib.sha256).digest()[:16]
+    return base64.b64encode(cipher + mac).decode("ascii")
+
+
+def panel_unseal(pp: PanelPaths, sealed: str) -> str | None:
+    key = hashlib.sha256(("seal:" + panel_secret(pp)).encode("utf-8")).digest()
+    try:
+        blob = base64.b64decode(sealed.encode("ascii"))
+        cipher, mac = blob[:-16], blob[-16:]
+    except (ValueError, IndexError):
+        return None
+    if not hmac.compare_digest(hmac.new(key, cipher, hashlib.sha256).digest()[:16], mac):
+        return None
+    return bytes(byte ^ key[index % len(key)] for index, byte in enumerate(cipher)).decode("utf-8", "replace")
+
+
+def panel_generate_password() -> str:
+    """Random proxy password: 16 chars, URL-safe, no ambiguous glyphs."""
+    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(16))
+
+
+# ---- state ----
+
+
+def panel_new_state() -> dict:
+    return {"version": 1, "admin_password_hash": "", "users": [], "created_at": panel_now()}
+
+
+def panel_load(pp: PanelPaths) -> dict:
+    try:
+        state = json.loads(pp.state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        state = panel_new_state()
+    if not isinstance(state, dict):
+        state = panel_new_state()
+    state.setdefault("version", 1)
+    state.setdefault("admin_password_hash", "")
+    state.setdefault("users", [])
+    if not isinstance(state["users"], list):
+        state["users"] = []
+    return state
+
+
+def panel_save(pp: PanelPaths, state: dict) -> None:
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = pp.state_file.with_name(pp.state_file.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, pp.state_file)
+    os.chmod(pp.state_file, 0o600)
+
+
+def panel_secret(pp: PanelPaths) -> str:
+    """Secret used to sign session cookies and subscription tokens."""
+    try:
+        secret = pp.secret_file.read_text(encoding="utf-8").strip()
+        if secret:
+            return secret
+    except OSError:
+        pass
+    secret = secrets.token_hex(32)
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(pp.secret_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(secret + "\n")
+    return secret
+
+
+def panel_token_sign(pp: PanelPaths, message: str) -> str:
+    return hmac.new(panel_secret(pp).encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+# ---- users ----
+
+
+def panel_find_user(state: dict, name: str) -> dict | None:
+    for user in state["users"]:
+        if user.get("name") == name:
+            return user
+    return None
+
+
+def panel_find_user_by_id(state: dict, public_id: str) -> dict | None:
+    for user in state["users"]:
+        if user.get("public_id") == public_id:
+            return user
+    return None
+
+
+def panel_normalize_locations(paths: Paths, wanted: list[str]) -> tuple[list[str], str | None]:
+    """Validate a list of location codes; returns (codes, error)."""
+    known = {location.code for location in discover_locations(paths)}
+    codes: list[str] = []
+    for raw in wanted:
+        code = normalize_code(str(raw))
+        if code not in known:
+            return [], f"unknown location '{code}'. Available: {', '.join(sorted(known)) or 'none'}"
+        if code not in codes:
+            codes.append(code)
+    if not codes:
+        return [], "pick at least one location"
+    return codes, None
+
+
+def panel_add_user(
+    pp: PanelPaths,
+    paths: Paths,
+    name: str,
+    password: str,
+    locations: list[str],
+    quota_gb: float | None,
+    expires_days: int | None,
+) -> tuple[dict | None, str | None]:
+    state = panel_load(pp)
+    name = name.strip()
+    if not PANEL_USERNAME_RE.fullmatch(name):
+        return None, "name must be 2-32 chars: letters, digits, dot, dash, underscore"
+    if len(password) < PANEL_PASSWORD_MIN:
+        return None, f"password must be at least {PANEL_PASSWORD_MIN} characters"
+    if panel_find_user(state, name):
+        return None, f"user '{name}' already exists"
+    if len(state["users"]) >= PANEL_MAX_USERS:
+        return None, f"limit of {PANEL_MAX_USERS} users reached"
+    codes, error = panel_normalize_locations(paths, locations)
+    if error:
+        return None, error
+    if quota_gb is not None and quota_gb <= 0:
+        return None, "quota must be greater than zero"
+    if expires_days is not None and expires_days <= 0:
+        return None, "expiry must be greater than zero"
+    user = {
+        "name": name,
+        "public_id": panel_token_sign(pp, "uid:" + name)[:16],
+        "password_enc": panel_seal(pp, password),
+        "locations": codes,
+        "quota_gb": quota_gb,
+        "used_bytes": 0,
+        "expires_at": (panel_now() + expires_days * 86400) if expires_days else None,
+        "enabled": True,
+        "created_at": panel_now(),
+    }
+    state["users"].append(user)
+    panel_save(pp, state)
+    return user, None
+
+
+def panel_update_user(
+    pp: PanelPaths,
+    paths: Paths,
+    name: str,
+    password: str | None = None,
+    locations: list[str] | None = None,
+    quota_gb: float | None | str = "keep",
+    expires_days: int | None | str = "keep",
+    enabled: bool | None = None,
+) -> tuple[dict | None, str | None]:
+    state = panel_load(pp)
+    user = panel_find_user(state, name)
+    if not user:
+        return None, f"user '{name}' not found"
+    if password is not None:
+        if len(password) < PANEL_PASSWORD_MIN:
+            return None, f"password must be at least {PANEL_PASSWORD_MIN} characters"
+        user["password_enc"] = panel_seal(pp, password)
+    if locations is not None:
+        codes, error = panel_normalize_locations(paths, locations)
+        if error:
+            return None, error
+        user["locations"] = codes
+    if quota_gb != "keep":
+        user["quota_gb"] = None if quota_gb in (None, "", 0) else max(float(quota_gb), 0.000001)
+    if expires_days != "keep":
+        if expires_days in (None, "", 0):
+            user["expires_at"] = None
+        else:
+            user["expires_at"] = panel_now() + int(float(expires_days)) * 86400
+    if enabled is not None:
+        user["enabled"] = bool(enabled)
+    panel_save(pp, state)
+    return user, None
+
+
+def panel_delete_user(pp: PanelPaths, name: str) -> tuple[bool, str | None]:
+    state = panel_load(pp)
+    before = len(state["users"])
+    state["users"] = [user for user in state["users"] if user.get("name") != name]
+    if len(state["users"]) == before:
+        return False, f"user '{name}' not found"
+    panel_save(pp, state)
+    return True, None
+
+
+def panel_user_active(user: dict) -> bool:
+    """A user is active when enabled, not expired, and under quota."""
+    if not user.get("enabled", True):
+        return False
+    expires_at = user.get("expires_at")
+    if expires_at and panel_now() >= float(expires_at):
+        return False
+    quota_gb = user.get("quota_gb")
+    if quota_gb:
+        try:
+            if int(user.get("used_bytes", 0)) >= float(quota_gb) * 1024**3:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+# ---- 3proxy config ----
+#
+# One listener per (user, location), so a config link selects the country:
+#   socks5://user:pass@host:PORT   where PORT = base + f(user, location)
+# 3proxy allocates a thread per connection, so a few hundred listeners are
+# cheap. Each listener accepts only its user and chains to that location's
+# Psiphon SOCKS (or HTTP) port.
+
+
+def panel_port_for(pp: PanelPaths, user: dict, code: str, kind: str) -> int:
+    """Stable port for (user, location, socks|http), inside a 1000-port span."""
+    digest = hashlib.sha256(f"{user['name']}|{code}|{kind}".encode("utf-8")).hexdigest()
+    base = pp.socks_port if kind == "socks" else pp.http_port
+    return base + (int(digest[:8], 16) % PANEL_PORT_SPAN)
+
+
+def panel_3proxy_config(pp: PanelPaths, paths: Paths, state: dict) -> str:
+    """Render 3proxy.cfg.
+
+    ACL order matters in 3proxy: `allow` must be immediately followed by its
+    `parent` line, and `deny *` must come last for the service.
+    """
+    locations = {location.code: location for location in discover_locations(paths)}
+    users = [user for user in state["users"] if panel_user_active(user)]
+    lines: list[str] = [
+        "# generated by dorgate panel - do not edit, changes are overwritten",
+        "daemon",
+        f"pidfile {pp.proxy_pid}",
+        f"log {pp.proxy_log} D",
+        'logformat "- +_L%t %U %N %C:%c %R:%r %I %O %E"',
+        "rotate 30",
+        "nserver 1.1.1.1",
+        "nscache 65536",
+        "timeouts 1 5 30 60 180 1800 15 60 15 5",
+        "maxconn 4096",
+    ]
+    if users:
+        # 3proxy's HTTP proxy only authenticates cleartext (`CL`) passwords;
+        # hashes are rejected for HTTP even where SOCKS would take them. The
+        # config file is therefore 0600 and root-owned, and holds the only
+        # clear copy outside the sealed state file.
+        entries = []
+        for user in users:
+            password = panel_unseal(pp, user.get("password_enc", "")) or ""
+            entries.append(f'"{user["name"]}:CL:{password}"')
+        lines.append("users " + " ".join(entries))
+    else:
+        lines.append("users __none__:CL:disabled-account")
+    lines.append("auth strong")
+
+    used_ports: set[int] = set()
+    listeners = 0
+    for user in users:
+        for code in user["locations"]:
+            location = locations.get(code)
+            if location is None:
+                continue
+            for kind, parent_port in (("socks", location.socks_port), ("http", location.http_port)):
+                if not parent_port.isdigit():
+                    continue
+                port = panel_port_for(pp, user, code, kind)
+                base = pp.socks_port if kind == "socks" else pp.http_port
+                for offset in range(PANEL_PORT_SPAN):
+                    candidate = base + ((port - base + offset) % PANEL_PORT_SPAN)
+                    if candidate not in used_ports:
+                        port = candidate
+                        break
+                used_ports.add(port)
+                parent_type = "socks5+" if kind == "socks" else "http"
+                service = "socks" if kind == "socks" else "proxy"
+                lines.append("flush")
+                lines.append(f"allow {user['name']}")
+                lines.append(f"parent 1000 {parent_type} 127.0.0.1 {parent_port}")
+                lines.append("deny *")
+                flag = " -u2" if kind == "socks" else ""
+                lines.append(f"{service} -p{port} -i{pp.listen_host}{flag}")
+                listeners += 1
+    if not listeners:
+        lines.append("flush")
+        lines.append("allow __none__")
+        lines.append("deny *")
+        lines.append(f"socks -p{pp.socks_port} -i127.0.0.1 -u2")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---- 3proxy process management ----
+
+
+def panel_3proxy_running(pp: PanelPaths) -> int | None:
+    try:
+        pid = int(pp.proxy_pid.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if not process_alive(pid):
+        return None
+    return pid
+
+
+def panel_3proxy_pids(pp: PanelPaths) -> list[int]:
+    """Every 3proxy running this panel's config, not just the pid file's one.
+
+    A crash between start and the pid write, or a stale pid file after a
+    panel restart, can leave an orphan holding the config ports; the next
+    start would then fail with "address in use" on every listener.
+    """
+    pids: list[int] = []
+    needle = str(pp.proxy_cfg).encode("utf-8")
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+            exe = os.readlink(entry / "exe")
+        except OSError:
+            continue
+        if needle in cmdline and Path(exe).name == pp.proxy_bin.name:
+            pids.append(int(entry.name))
+    return pids
+
+
+def panel_3proxy_kill_orphans(pp: PanelPaths) -> int:
+    killed = 0
+    for pid in panel_3proxy_pids(pp):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+        except OSError:
+            pass
+    if killed:
+        for _ in range(30):
+            if not panel_3proxy_pids(pp):
+                break
+            time.sleep(0.1)
+    return killed
+
+
+def panel_3proxy_start(pp: PanelPaths) -> tuple[bool, str]:
+    if panel_3proxy_running(pp):
+        return panel_3proxy_reload(pp)
+    panel_3proxy_kill_orphans(pp)
+    if not pp.proxy_bin.exists():
+        return False, f"3proxy is not installed: {pp.proxy_bin}"
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    pp.proxy_log_dir.mkdir(parents=True, exist_ok=True)
+    # 3proxy's `daemon` mode forks and keeps the parent's stdio open, so never
+    # capture its output here: that would block until the daemon exits. A bad
+    # config is reported in the parent's exit code and on stderr, which we
+    # keep in a small start log next to the config.
+    start_log = pp.state_dir / "3proxy.start.log"
+    with start_log.open("ab") as err:
+        err.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode("utf-8"))
+        process = subprocess.Popen(
+            [str(pp.proxy_bin), str(pp.proxy_cfg)],
+            stdout=err,
+            stderr=err,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    try:
+        code = process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        # Still running = it daemonized. Give it a moment to write the pid file.
+        time.sleep(0.3)
+        pid = panel_3proxy_running(pp)
+        if pid is None:
+            return False, f"3proxy did not write a pid file; see {start_log}"
+        return True, f"3proxy started (PID {pid})"
+    if code != 0 or panel_3proxy_running(pp) is None:
+        detail = start_log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        return False, f"3proxy failed to start: {detail[-1] if detail else 'no process'}"
+    return True, f"3proxy started (PID {panel_3proxy_running(pp)})"
+
+
+def panel_3proxy_reload(pp: PanelPaths) -> tuple[bool, str]:
+    """3proxy reloads its config on SIGHUP."""
+    pid = panel_3proxy_running(pp)
+    if pid is None:
+        return panel_3proxy_start(pp)
+    try:
+        os.kill(pid, signal.SIGHUP)
+    except OSError as exc:
+        return False, f"cannot signal 3proxy: {exc}"
+    return True, "3proxy reloaded"
+
+
+def panel_3proxy_stop(pp: PanelPaths) -> tuple[bool, str]:
+    pid = panel_3proxy_running(pp)
+    if pid is None:
+        pp.proxy_pid.unlink(missing_ok=True)
+        return True, "3proxy is not running"
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        return False, f"cannot stop 3proxy: {exc}"
+    for _ in range(30):
+        if not process_alive(pid):
+            break
+        time.sleep(0.1)
+    panel_3proxy_kill_orphans(pp)
+    pp.proxy_pid.unlink(missing_ok=True)
+    return True, "3proxy stopped"
+
+
+def panel_apply(pp: PanelPaths, paths: Paths) -> tuple[bool, str]:
+    """Regenerate 3proxy.cfg and restart the gateway.
+
+    3proxy's SIGHUP re-reads ACLs but never opens or closes listeners, and
+    every config change here changes the listener set (one port per user and
+    location), so a restart is the only honest way to apply it. Existing
+    client connections drop; they reconnect within seconds.
+    """
+    state = panel_load(pp)
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = pp.proxy_cfg.with_name(pp.proxy_cfg.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(panel_3proxy_config(pp, paths, state))
+    os.replace(tmp, pp.proxy_cfg)
+    if panel_3proxy_running(pp) is not None:
+        # Pull the usage total before the restart clears nothing: the log is
+        # append-only and survives, so a plain stop/start is enough.
+        panel_usage_refresh(pp)
+        panel_3proxy_stop(pp)
+    return panel_3proxy_start(pp)
+
+
+# ---- usage from the 3proxy log ----
+# Log line: "<epoch> <user> <service> <client> <parent> <in> <out> <err>"
+LOG_LINE_RE = re.compile(r"^(\d+)\s+(\S+)\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
+
+
+def panel_usage_from_log(pp: PanelPaths, watermark: int) -> tuple[dict[str, int], int]:
+    """Sum bytes per user from 3proxy logs for lines newer than `watermark`.
+
+    3proxy writes one line per closed connection with a one-second timestamp,
+    so lines sharing the watermark's second are skipped on purpose: they were
+    counted by the run that set it. Returns (usage, new watermark).
+
+    With `rotate` and the `D` suffix the live file is `3proxy.log` and older
+    ones are `3proxy.log.YYYY-MM-DD`; both are read.
+    """
+    usage: dict[str, int] = {}
+    newest = watermark
+    if not pp.proxy_log_dir.exists():
+        return usage, newest
+    for path in sorted(pp.proxy_log_dir.glob("3proxy.log*")):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    match = LOG_LINE_RE.match(line)
+                    if not match:
+                        continue
+                    stamp = int(match.group(1))
+                    newest = max(newest, stamp)
+                    if stamp <= watermark:
+                        continue
+                    user = match.group(2)
+                    if user in {"-", "__none__"}:
+                        continue
+                    usage[user] = usage.get(user, 0) + int(match.group(3)) + int(match.group(4))
+        except OSError:
+            continue
+    return usage, newest
+
+
+def panel_usage_refresh(pp: PanelPaths) -> None:
+    """Pull per-user byte totals from the 3proxy log into the state file."""
+    state = panel_load(pp)
+    watermark = int(state.get("usage_watermark", 0) or 0)
+    usage, newest = panel_usage_from_log(pp, watermark)
+    if not usage and newest == watermark:
+        return
+    for name, total in usage.items():
+        user = panel_find_user(state, name)
+        if user is None:
+            continue
+        user["used_bytes"] = int(user.get("used_bytes", 0)) + total
+    state["usage_watermark"] = newest
+    panel_save(pp, state)
+
+
+# ---- client links ----
+
+
+def panel_server_host(pp: PanelPaths) -> str:
+    return pp.public_host or pp.server_ip or ""
+
+
+def panel_quote(value: str) -> str:
+    return quote(value, safe="")
+
+
+def panel_user_links(pp: PanelPaths, paths: Paths, user: dict, password: str | None = None) -> list[dict]:
+    """Proxy links for a user: one SOCKS and one HTTP link per location."""
+    host = panel_server_host(pp)
+    password = password or panel_unseal(pp, user.get("password_enc", "")) or "PASSWORD"
+    auth = f"{panel_quote(user['name'])}:{panel_quote(password)}@"
+    links = []
+    for code in user["locations"]:
+        for kind, scheme in (("socks", "socks5"), ("http", "http")):
+            port = panel_port_for(pp, user, code, kind)
+            links.append({
+                "location": code,
+                "type": scheme,
+                "port": port,
+                "uri": f"{scheme}://{auth}{host}:{port}#{quote(f'Dorgate {code} {scheme.upper()}')}",
+            })
+    return links
+
+
+def panel_subscription(pp: PanelPaths, paths: Paths, user: dict) -> str:
+    """Base64 body for a subscription link: one proxy URI per line (the
+    v2rayN / NekoBox / Streisand convention for plain proxies)."""
+    lines = [link["uri"] for link in panel_user_links(pp, paths, user) if link["type"] == "socks5"]
+    return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
+
+
+def panel_subscription_token(pp: PanelPaths, user: dict) -> str:
+    return panel_token_sign(pp, "sub:" + user["name"])[:24]
+
+
+def panel_subscription_path(pp: PanelPaths, user: dict) -> str:
+    return f"/sub/{user['public_id']}/{panel_subscription_token(pp, user)}"
+
+
+# ---- sessions ----
+
+
+def panel_session_create(pp: PanelPaths) -> str:
+    stamp = str(int(panel_now()))
+    token = secrets.token_urlsafe(24)
+    return f"{stamp}.{token}.{panel_token_sign(pp, 'session:' + stamp + ':' + token)}"
+
+
+def panel_session_valid(pp: PanelPaths, value: str) -> bool:
+    try:
+        stamp, token, signature = value.split(".", 2)
+    except ValueError:
+        return False
+    if panel_now() - int(stamp) > PANEL_SESSION_SECONDS:
+        return False
+    return hmac.compare_digest(panel_token_sign(pp, "session:" + stamp + ":" + token), signature)
+
+
+# ---------------------------------------------------------------------------
+# Panel HTTP server: login page, JSON API for the single-page UI, and the
+# public subscription endpoint (/sub/...) that clients fetch.
+# ---------------------------------------------------------------------------
+
+
+def panel_http_setup(pp: PanelPaths) -> None:
+    """Bind once, before any request; the handler class carries shared state."""
+    PanelRequestHandler.pp = pp
+    PanelRequestHandler.paths = build_paths()
+    PanelRequestHandler.secret = panel_secret(pp)
+
+
+class PanelRequestHandler(BaseHTTPRequestHandler):
+    server_version = f"DorgatePanel/{VERSION}"
+    protocol_version = "HTTP/1.1"
+    pp: PanelPaths | None = None
+    paths: Paths | None = None
+    secret: str = ""
+    lock = threading.Lock()
+
+    # ---- plumbing ----
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        message = fmt % args if args else fmt
+        # Never log the session cookie or a subscription token in full.
+        message = re.sub(r"(/sub/[0-9a-f]{16}/)[0-9a-f]+", r"\1***", message)
+        sys.stderr.write(f"[panel] {self.address_string()} {message}\n")
+
+    def send_body(self, status: int, body: bytes, content_type: str, extra: list[tuple[str, str]] | None = None, close: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for name, value in extra or []:
+            self.send_header(name, value)
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_json(self, status: int, payload: dict, extra: list[tuple[str, str]] | None = None, close: bool = False) -> None:
+        self.send_body(status, json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8", extra, close)
+
+    def drain_body(self) -> None:
+        """Consume an unread request body so the connection stays in sync."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if 0 < length <= 64 * 1024:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
+    def send_html(self, status: int, html: str) -> None:
+        self.send_body(status, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def cookie_value(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return None
+
+    def logged_in(self) -> bool:
+        pp = self.require_pp()
+        session = self.cookie_value(PANEL_COOKIE_NAME)
+        return bool(session) and panel_session_valid(pp, session)
+
+    def require_pp(self) -> PanelPaths:
+        if self.pp is None:
+            raise SystemExit("panel is not configured")
+        return self.pp
+
+    def require_paths(self) -> Paths:
+        if self.paths is None:
+            raise SystemExit("panel is not configured")
+        return self.paths
+
+    def read_json_body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        length = max(0, min(length, 64 * 1024))
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def read_form_body(self) -> dict:
+        """application/x-www-form-urlencoded (the login form)."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(max(0, min(length, 16 * 1024))) if length else b""
+        data = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+        return {key: values[0] for key, values in data.items() if values}
+
+    # ---- routing ----
+
+    def do_GET(self) -> None:  # noqa: N802 (http.server API)
+        self.dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.dispatch("POST")
+
+    def dispatch(self, method: str) -> None:
+        try:
+            self.route(method)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # keep the server alive; report to the UI
+            try:
+                self.drain_body()
+                self.send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True)
+            except Exception:
+                self.close_connection = True
+
+    def route(self, method: str) -> None:
+        pp = self.require_pp()
+        parsed = urlparse(self.path)
+        parts = [part for part in parsed.path.split("/") if part]
+
+        # public: subscription for clients
+        if len(parts) == 3 and parts[0] == "sub" and method == "GET":
+            self.route_subscription(parts[1], parts[2])
+            return
+        # public: login + static assets
+        if parts == ["login"] and method == "GET":
+            self.route_login_page()
+            return
+        if parts == ["login"] and method == "POST":
+            self.route_login_submit()
+            return
+        if parts == ["logout"] and method == "POST":
+            self.route_logout()
+            return
+        if parts == ["app.js"] and method == "GET":
+            self.send_body(200, PANEL_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            return
+        if parts == ["app.css"] and method == "GET":
+            self.send_body(200, PANEL_CSS.encode("utf-8"), "text/css; charset=utf-8")
+            return
+
+        # everything else needs a session
+        if not self.logged_in():
+            if parts[:1] == ["api"]:
+                self.drain_body()
+                self.send_json(401, {"ok": False, "error": "login required"}, close=True)
+            else:
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            return
+        if parts == ["api", "state"] and method == "GET":
+            self.route_state()
+            return
+        if parts == ["api", "users"] and method == "POST":
+            self.route_user_add()
+            return
+        if len(parts) == 4 and parts[:2] == ["api", "users"] and method == "POST":
+            self.route_user_action(parts[2], parts[3])
+            return
+        if parts == ["api", "proxy", "start"] and method == "POST":
+            self.route_proxy("start")
+            return
+        if parts == ["api", "proxy", "stop"] and method == "POST":
+            self.route_proxy("stop")
+            return
+        if parts == ["api", "proxy", "reload"] and method == "POST":
+            self.route_proxy("reload")
+            return
+        if len(parts) == 3 and parts[:2] == ["api", "tunnel"] and method == "POST":
+            self.route_tunnel(parts[2])
+            return
+        if len(parts) == 3 and parts[:2] == ["api", "admin"] and parts[2] == "password" and method == "POST":
+            self.route_admin_password()
+            return
+        if parts == []:
+            self.route_app_page()
+            return
+        self.drain_body()
+        self.send_json(404, {"ok": False, "error": f"no such endpoint: {method} /{'/'.join(parts)}"}, close=True)
+        return
+
+    # ---- auth ----
+
+    def route_login_page(self) -> None:
+        pp = self.require_pp()
+        if self.logged_in():
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        state = panel_load(pp)
+        setup = not state.get("admin_password_hash")
+        self.send_html(200, PANEL_LOGIN_HTML.replace("{{SETUP}}", "1" if setup else "0"))
+
+    def route_login_submit(self) -> None:
+        pp = self.require_pp()
+        form = self.read_form_body()
+        username = (form.get("username") or "").strip()
+        password = form.get("password") or ""
+        state = panel_load(pp)
+        if not state.get("admin_password_hash"):
+            # first run: the form creates the admin password
+            if len(password) < PANEL_ADMIN_PASSWORD_MIN:
+                self.send_json(400, {"ok": False, "error": f"choose a password of at least {PANEL_ADMIN_PASSWORD_MIN} characters"})
+                return
+            state["admin_password_hash"] = panel_password_hash(password)
+            state.setdefault("admin_username", username or "admin")
+            panel_save(pp, state)
+        elif not panel_password_ok(password, state["admin_password_hash"]):
+            self.send_json(401, {"ok": False, "error": "wrong username or password"})
+            return
+        session = panel_session_create(pp)
+        cookie = f"{PANEL_COOKIE_NAME}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={PANEL_SESSION_SECONDS}"
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" or os.environ.get("DORGATE_PANEL_SECURE_COOKIE") else ""
+        self.send_json(200, {"ok": True}, extra=[("Set-Cookie", cookie + secure)])
+
+    def route_logout(self) -> None:
+        self.send_json(200, {"ok": True}, extra=[("Set-Cookie", f"{PANEL_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0")])
+
+    def route_admin_password(self) -> None:
+        pp = self.require_pp()
+        body = self.read_json_body()
+        current = str(body.get("current", ""))
+        new = str(body.get("new", ""))
+        state = panel_load(pp)
+        if not panel_password_ok(current, state["admin_password_hash"]):
+            self.send_json(401, {"ok": False, "error": "current password is wrong"})
+            return
+        if len(new) < PANEL_ADMIN_PASSWORD_MIN:
+            self.send_json(400, {"ok": False, "error": f"new password must be at least {PANEL_ADMIN_PASSWORD_MIN} characters"})
+            return
+        state["admin_password_hash"] = panel_password_hash(new)
+        panel_save(pp, state)
+        self.send_json(200, {"ok": True})
+
+    # ---- state ----
+
+    def route_state(self) -> None:
+        pp = self.require_pp()
+        paths = self.require_paths()
+        with self.lock:
+            panel_usage_refresh(pp)
+            state = panel_load(pp)
+        tunnels = []
+        for location in discover_locations(paths):
+            pids = running_pids(paths, location)
+            tunnels.append({
+                "code": location.code,
+                "running": bool(pids),
+                "pids": pids,
+                "socks_port": location.socks_port,
+                "http_port": location.http_port,
+            })
+        users = []
+        for user in state["users"]:
+            sealed = user.get("password_enc", "")
+            password = panel_unseal(pp, sealed) or ""
+            item = {key: user.get(key) for key in ("name", "public_id", "locations", "quota_gb", "used_bytes", "expires_at", "enabled", "created_at")}
+            item["active"] = panel_user_active(user)
+            item["links"] = panel_user_links(pp, paths, user, password)
+            item["subscription_path"] = panel_subscription_path(pp, user)
+            users.append(item)
+        proxy_pid = panel_3proxy_running(pp)
+        self.send_json(200, {
+            "ok": True,
+            "version": VERSION,
+            "setup_needed": False,
+            "server_host": panel_server_host(pp),
+            "proxy": {"running": proxy_pid is not None, "pid": proxy_pid, "socks_port": pp.socks_port, "http_port": pp.http_port},
+            "tunnels": tunnels,
+            "users": users,
+            "limits": {"max_users": PANEL_MAX_USERS, "password_min": PANEL_PASSWORD_MIN},
+        })
+
+    # ---- users ----
+
+    def route_user_add(self) -> None:
+        pp = self.require_pp()
+        paths = self.require_paths()
+        body = self.read_json_body()
+        name = str(body.get("name", "")).strip()
+        password = str(body.get("password", "")).strip() or panel_generate_password()
+        locations = body.get("locations") or []
+        if isinstance(locations, str):
+            locations = [locations]
+        quota = body.get("quota_gb")
+        expires = body.get("expires_days")
+        try:
+            quota_gb = float(quota) if quota not in (None, "", 0, "0") else None
+        except (TypeError, ValueError):
+            self.send_json(400, {"ok": False, "error": "quota must be a number"})
+            return
+        try:
+            expires_days = int(float(expires)) if expires not in (None, "", 0, "0") else None
+        except (TypeError, ValueError):
+            self.send_json(400, {"ok": False, "error": "expiry must be a number of days"})
+            return
+        with self.lock:
+            user, error = panel_add_user(pp, paths, name, password, locations, quota_gb, expires_days)
+            if error:
+                self.send_json(400, {"ok": False, "error": error})
+                return
+            ok, message = panel_apply(pp, paths)
+        self.send_json(200 if ok else 500, {"ok": ok, "user": self.user_view(user), "proxy": message, "error": None if ok else message})
+
+    def route_user_action(self, name: str, action: str) -> None:
+        pp = self.require_pp()
+        paths = self.require_paths()
+        body = self.read_json_body()
+        with self.lock:
+            state = panel_load(pp)
+            user = panel_find_user(state, name)
+            if user is None:
+                self.send_json(404, {"ok": False, "error": f"user '{name}' not found"})
+                return
+            if action == "delete":
+                ok, error = panel_delete_user(pp, name)
+                if error:
+                    self.send_json(404, {"ok": False, "error": error})
+                    return
+            elif action == "enable":
+                panel_update_user(pp, paths, name, enabled=True)
+            elif action == "disable":
+                panel_update_user(pp, paths, name, enabled=False)
+            elif action == "update":
+                _, error = panel_update_user(
+                    pp, paths, name,
+                    password=str(body["password"]) if body.get("password") else None,
+                    locations=body.get("locations") if body.get("locations") is not None else None,
+                    quota_gb=body.get("quota_gb", "keep"),
+                    expires_days=body.get("expires_days", "keep"),
+                )
+                if error:
+                    self.send_json(400, {"ok": False, "error": error})
+                    return
+            elif action == "reset-password":
+                password = panel_generate_password()
+                panel_update_user(pp, paths, name, password=password)
+            elif action == "reset-usage":
+                user["used_bytes"] = 0
+                # Jump the watermark past everything already in the log: those
+                # bytes predate the reset, and the next apply would otherwise
+                # count them back onto the zeroed counter.
+                _, newest = panel_usage_from_log(pp, int(state.get("usage_watermark", 0) or 0))
+                state["usage_watermark"] = newest
+                panel_save(pp, state)
+            else:
+                self.send_json(404, {"ok": False, "error": f"unknown action '{action}'"})
+                return
+            ok, message = panel_apply(pp, paths)
+        state = panel_load(pp)
+        user = panel_find_user(state, name)
+        self.send_json(200 if ok else 500, {"ok": ok, "user": self.user_view(user), "proxy": message, "error": None if ok else message})
+
+    def user_view(self, user: dict | None) -> dict | None:
+        if user is None:
+            return None
+        pp = self.require_pp()
+        paths = self.require_paths()
+        password = panel_unseal(pp, user.get("password_enc", "")) or ""
+        item = {key: user.get(key) for key in ("name", "public_id", "locations", "quota_gb", "used_bytes", "expires_at", "enabled", "created_at")}
+        item["active"] = panel_user_active(user)
+        item["links"] = panel_user_links(pp, paths, user, password)
+        item["subscription_path"] = panel_subscription_path(pp, user)
+        return item
+
+    # ---- proxy + tunnels ----
+
+    def route_proxy(self, action: str) -> None:
+        pp = self.require_pp()
+        paths = self.require_paths()
+        with self.lock:
+            if action == "start":
+                ok, message = panel_apply(pp, paths)
+            elif action == "reload":
+                ok, message = panel_apply(pp, paths)
+            else:
+                ok, message = panel_3proxy_stop(pp)
+        self.send_json(200 if ok else 500, {"ok": ok, "proxy": message, "error": None if ok else message})
+
+    def route_tunnel(self, code: str) -> None:
+        paths = self.require_paths()
+        locations, error = api_resolve_locations(paths, code)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        results = []
+        for location in locations:
+            if not running_pids(paths, location):
+                started, message = start_location(paths, location)
+                results.append({"code": location.code, "action": "start", "ok": started, "message": message})
+            else:
+                stopped, message = stop_location(paths, location)
+                results.append({"code": location.code, "action": "stop", "ok": stopped, "message": message})
+        self.send_json(200, {"ok": True, "results": results})
+
+    # ---- subscription ----
+
+    def route_subscription(self, public_id: str, token: str) -> None:
+        pp = self.require_pp()
+        paths = self.require_paths()
+        state = panel_load(pp)
+        user = panel_find_user_by_id(state, public_id)
+        if user is None or not hmac.compare_digest(panel_subscription_token(pp, user), token):
+            self.send_body(404, b"not found\n", "text/plain; charset=utf-8")
+            return
+        if not panel_user_active(user):
+            self.send_body(403, b"this config is disabled or expired\n", "text/plain; charset=utf-8")
+            return
+        body = panel_subscription(pp, paths, user).encode("ascii")
+        self.send_body(200, body, "text/plain; charset=utf-8", extra=[("Content-Disposition", 'attachment; filename="dorgate.txt"'), ("Profile-Update-Interval", "12")])
+
+    # ---- pages ----
+
+    def route_app_page(self) -> None:
+        self.send_html(200, PANEL_APP_HTML)
+
+
+PANEL_CSS = """
+:root{--bg:#0f1420;--card:#182036;--line:#263352;--text:#e8edf7;--muted:#8d9bb8;--accent:#4f8cff;--ok:#2ecc8f;--bad:#ff5c7a;--warn:#ffb84d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Vazirmatn",sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);background:#111a2e}
+header h1{font-size:18px;margin:0;letter-spacing:.3px}
+header .spacer{flex:1}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--text);padding:7px 13px;border-radius:8px}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{border-color:var(--bad);color:var(--bad)}
+button.small{padding:4px 9px;font-size:13px}
+button:disabled{opacity:.5;cursor:default}
+main{max-width:1180px;margin:0 auto;padding:22px}
+section{margin-bottom:30px}
+h2{font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin:0 0 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.card .code{font-size:22px;font-weight:700}
+.card .sub{color:var(--muted);font-size:13px;margin-top:2px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;vertical-align:middle;background:var(--muted)}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.off{background:var(--bad)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--muted);font-weight:600;font-size:13px}
+tr:last-child td{border-bottom:none}
+.tag{display:inline-block;background:#223055;border:1px solid var(--line);border-radius:6px;padding:1px 7px;font-size:12px;margin:1px 2px}
+.pill{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;border:1px solid var(--line);color:var(--muted)}
+.pill.ok{color:var(--ok);border-color:var(--ok)}
+.pill.bad{color:var(--bad);border-color:var(--bad)}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.linkbox{display:flex;gap:8px;align-items:center;background:#0b1020;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
+.linkbox code{flex:1;overflow:auto;white-space:nowrap}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1b2540;border:1px solid var(--line);padding:10px 16px;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.4);opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+.toast.show{opacity:1}
+.toast.err{border-color:var(--bad);color:var(--bad)}
+.modal-bg{position:fixed;inset:0;background:rgba(3,6,14,.7);display:none;align-items:center;justify-content:center;padding:20px;z-index:10}
+.modal-bg.show{display:flex}
+.modal{background:var(--card);border:1px solid var(--line);border-radius:14px;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:20px}
+.modal h3{margin:0 0 14px;font-size:17px}
+label{display:block;color:var(--muted);font-size:13px;margin:10px 0 4px}
+input[type=text],input[type=password],input[type=number],select{width:100%;font:inherit;padding:9px 11px;border-radius:8px;border:1px solid var(--line);background:#0b1020;color:var(--text)}
+.checks{display:flex;flex-wrap:wrap;gap:8px}
+.checks label{display:flex;align-items:center;gap:6px;margin:0;padding:6px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;color:var(--text);font-size:14px}
+.checks input{width:auto}
+.checks label.sel{border-color:var(--accent);background:#1a2a52}
+.footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.hint{color:var(--muted);font-size:13px}
+.login{max-width:380px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px}
+.login h1{margin:0 0 4px;font-size:20px}
+.login p{color:var(--muted);margin:0 0 16px}
+.stat{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.stat .card{min-width:150px}
+.stat .n{font-size:24px;font-weight:700}
+.progress{height:6px;background:#0b1020;border-radius:3px;overflow:hidden;margin-top:6px}
+.progress i{display:block;height:100%;background:var(--accent)}
+"""
+
+PANEL_LOGIN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dorgate</title><link rel="stylesheet" href="/app.css"></head>
+<body><div class="login" id="setup={{SETUP}}">
+<h1>Dorgate</h1>
+<p id="hint">Sign in to the panel</p>
+<form id="f">
+<label>Username</label><input type="text" name="username" autocomplete="username" value="admin">
+<label>Password</label><input type="password" name="password" autocomplete="current-password" required>
+<div class="footer"><button class="primary" type="submit" id="go">Sign in</button></div>
+</form></div>
+<script>
+const setup = document.getElementById('setup').id.endsWith('1');
+if (setup) { document.getElementById('hint').textContent = 'First run: choose the admin password (10+ characters).'; document.getElementById('go').textContent = 'Create admin'; }
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const r = await fetch('/login', {method:'POST', body:new URLSearchParams(fd)});
+  const j = await r.json().catch(() => ({error:'no answer'}));
+  if (r.ok) location.href = '/'; else alert(j.error || 'failed');
+};
+</script></body></html>"""
+
+PANEL_APP_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dorgate</title><link rel="stylesheet" href="/app.css"></head>
+<body>
+<header><h1>Dorgate</h1><span class="pill" id="ver"></span><span class="spacer"></span>
+<button class="small" id="tunnels-toggle">Tunnels</button>
+<button class="small" id="proxy-btn">Proxy: ...</button>
+<button class="small" onclick="openPwd()">Admin password</button>
+<button class="small" onclick="logout()">Log out</button></header>
+<main>
+<div class="stat">
+<div class="card"><div class="n" id="s-tunnels">0</div><div class="sub">tunnels running</div></div>
+<div class="card"><div class="n" id="s-users">0</div><div class="sub">users</div></div>
+<div class="card"><div class="n" id="s-listeners">0</div><div class="sub">config ports</div></div>
+<div class="card"><div class="n" id="s-proxy">off</div><div class="sub">proxy gateway</div></div>
+</div>
+<section id="tunnels" style="display:none"><h2>Tunnels</h2><div class="grid" id="tgrid"></div></section>
+<section><h2>Users</h2>
+<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="primary" id="add-user">+ Add user</button></div>
+<table><thead><tr><th>User</th><th>Locations</th><th>Usage</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody id="users"></tbody></table>
+</section>
+</main>
+<div class="modal-bg" id="m-user"><div class="modal"><h3 id="m-user-title">Add user</h3>
+<label>Name (letters, digits, dot, dash, underscore)</label><input type="text" id="u-name">
+<label>Password (leave empty to generate)</label><input type="text" id="u-pass" autocomplete="off">
+<label>Locations</label><div class="checks" id="u-locs"></div>
+<label>Quota in GB (empty = unlimited)</label><input type="number" id="u-quota" min="0" step="0.1">
+<label>Expires in days (empty = never)</label><input type="number" id="u-exp" min="0" step="1">
+<div class="footer"><button onclick="closeModal('m-user')">Cancel</button><button class="primary" id="u-save">Save</button></div>
+</div></div>
+<div class="modal-bg" id="m-config"><div class="modal"><h3 id="c-title">Config</h3>
+<p class="hint">One link per location. SOCKS5 works in most clients (v2rayN, NekoBox, Streisand, Hiddify); HTTP for apps that only know HTTP proxies. Password is shown once here; copy it now.</p>
+<div id="c-links"></div>
+<label>Subscription link (import in the client)</label><div class="linkbox"><code id="c-sub"></code><button class="small" onclick="copyText(document.getElementById('c-sub').textContent)">Copy</button></div>
+<div class="footer"><button onclick="closeModal('m-config')">Close</button></div>
+</div></div>
+<div class="modal-bg" id="m-pwd"><div class="modal"><h3>Change admin password</h3>
+<label>Current</label><input type="password" id="p-cur">
+<label>New (10+ characters)</label><input type="password" id="p-new">
+<div class="footer"><button onclick="closeModal('m-pwd')">Cancel</button><button class="primary" onclick="savePwd()">Save</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body></html>"""
+
+PANEL_JS = r"""
+let S = null;
+const $ = (id) => document.getElementById(id);
+function toast(msg, err) { const t = $('toast'); t.textContent = msg; t.className = 'toast show' + (err ? ' err' : ''); setTimeout(() => t.className = 'toast', 2600); }
+function closeModal(id) { $(id).classList.remove('show'); }
+function copyText(text) { navigator.clipboard.writeText(text).then(() => toast('Copied'), () => toast('Copy failed', true)); }
+function gb(bytes) { if (!bytes) return '0 MB'; return bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : (bytes / 1e6).toFixed(1) + ' MB'; }
+function fmtDate(sec) { return sec ? new Date(sec * 1000).toLocaleDateString() : 'never'; }
+async function api(path, body) {
+  // every api() call is a POST: state-changing endpoints accept nothing else
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({ ok: false, error: 'no answer' }));
+  if (r.status === 401) { location.href = '/login'; throw new Error('login'); }
+  return j;
+}
+async function load() {
+  const r = await fetch('/api/state');
+  const j = await r.json().catch(() => ({ ok: false, error: 'no answer' }));
+  if (r.status === 401) { location.href = '/login'; return; }
+  if (!j.ok) { toast(j.error || 'failed', true); return; }
+  S = j; render();
+}
+function render() {
+  $('ver').textContent = 'v' + S.version;
+  const running = S.tunnels.filter(t => t.running).length;
+  $('s-tunnels').textContent = running + '/' + S.tunnels.length;
+  $('s-users').textContent = S.users.length;
+  $('s-listeners').textContent = S.users.reduce((n, u) => n + u.links.length, 0);
+  $('s-proxy').textContent = S.proxy.running ? 'on' : 'off';
+  $('s-proxy').style.color = S.proxy.running ? 'var(--ok)' : 'var(--bad)';
+  $('proxy-btn').textContent = S.proxy.running ? 'Proxy: on (reload)' : 'Proxy: off (start)';
+  // tunnels
+  $('tgrid').innerHTML = S.tunnels.map(t => `<div class="card"><div class="code"><span class="dot ${t.running ? 'on' : 'off'}"></span>${t.code}</div>
+  <div class="sub">socks ${t.socks_port} · http ${t.http_port}</div>
+  <div style="margin-top:8px"><button class="small" onclick="toggleTunnel('${t.code}')">${t.running ? 'Stop' : 'Start'}</button></div></div>`).join('');
+  // users
+  $('users').innerHTML = S.users.map(u => `<tr>
+  <td><b>${esc(u.name)}</b><div class="sub mono">${gb(u.used_bytes)}${u.quota_gb ? ' / ' + u.quota_gb + ' GB' : ''}</div>
+  <div class="progress"><i style="width:${u.quota_gb ? Math.min(100, u.used_bytes / (u.quota_gb * 1e9) * 100) : 0}%"></i></div></td>
+  <td>${u.locations.map(l => `<span class="tag">${l}</span>`).join('')}</td>
+  <td class="mono">${gb(u.used_bytes)}</td>
+  <td>${fmtDate(u.expires_at)}</td>
+  <td><span class="pill ${u.active ? 'ok' : 'bad'}">${u.active ? 'active' : (u.enabled ? 'expired/quota' : 'disabled')}</span></td>
+  <td><div class="row-actions">
+    <button class="small" onclick='showConfig(${JSON.stringify(u.name)})'>Config</button>
+    <button class="small" onclick='editUser(${JSON.stringify(u.name)})'>Edit</button>
+    <button class="small" onclick='toggleUser(${JSON.stringify(u.name)}, ${!u.enabled})'>${u.enabled ? 'Disable' : 'Enable'}</button>
+    <button class="small" onclick='resetUsage(${JSON.stringify(u.name)})'>Reset usage</button>
+    <button class="small danger" onclick='delUser(${JSON.stringify(u.name)})'>Delete</button>
+  </div></td></tr>`).join('');
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+$('tunnels-toggle').onclick = () => { const el = $('tunnels'); el.style.display = el.style.display === 'none' ? '' : 'none'; };
+$('proxy-btn').onclick = async () => { const j = await api('/api/proxy/' + (S.proxy.running ? 'reload' : 'start')); toast(j.proxy || j.error, !j.ok); load(); };
+async function toggleTunnel(code) { toast('Working...'); const j = await api('/api/tunnel/' + code); toast(j.results.map(r => r.code + ': ' + r.action + (r.ok ? '' : ' failed')).join(', '), !j.ok); setTimeout(load, 800); }
+async function logout() { await fetch('/logout', { method: 'POST' }); location.href = '/login'; }
+// users modal
+let editing = null;
+function openUser(u) {
+  editing = u ? u.name : null;
+  $('m-user-title').textContent = u ? 'Edit ' + u.name : 'Add user';
+  $('u-name').value = u ? u.name : ''; $('u-name').disabled = !!u;
+  $('u-pass').value = '';
+  $('u-quota').value = u && u.quota_gb ? u.quota_gb : '';
+  $('u-exp').value = '';
+  $('u-locs').innerHTML = S.tunnels.map(t => `<label class="${u && u.locations.includes(t.code) ? 'sel' : ''}"><input type="checkbox" value="${t.code}" ${u && u.locations.includes(t.code) ? 'checked' : ''}>${t.code}</label>`).join('');
+  $('u-locs').querySelectorAll('label').forEach(l => l.onclick = () => l.classList.toggle('sel'));
+  $('m-user').classList.add('show');
+}
+$('add-user').onclick = () => openUser(null);
+function editUser(name) { openUser(S.users.find(u => u.name === name)); }
+$('u-save').onclick = async () => {
+  const locs = [...$('u-locs').querySelectorAll('input:checked')].map(i => i.value);
+  const body = { name: $('u-name').value.trim(), password: $('u-pass').value, locations: locs,
+    quota_gb: $('u-quota').value || '', expires_days: $('u-exp').value || '' };
+  if (editing && !body.password) delete body.password;
+  const j = editing ? await api('/api/users/' + encodeURIComponent(editing) + '/update', body) : await api('/api/users', body);
+  if (!j.ok) { toast(j.error || 'failed', true); return; }
+  closeModal('m-user'); toast(j.proxy || 'saved'); load();
+  if (!editing && j.user) showConfig(j.user.name);
+};
+async function delUser(name) { if (!confirm('Delete ' + name + '? Its config stops working at once.')) return; const j = await api('/api/users/' + encodeURIComponent(name) + '/delete'); toast(j.proxy || j.error, !j.ok); load(); }
+async function toggleUser(name, enable) { const j = await api('/api/users/' + encodeURIComponent(name) + (enable ? '/enable' : '/disable')); toast(j.proxy || j.error, !j.ok); load(); }
+async function resetUsage(name) { const j = await api('/api/users/' + encodeURIComponent(name) + '/reset-usage'); toast('usage reset', !j.ok); load(); }
+function showConfig(name) {
+  const u = S.users.find(x => x.name === name); if (!u) return;
+  $('c-title').textContent = 'Config for ' + u.name;
+  $('c-links').innerHTML = u.links.map(l => `<div class="linkbox"><span class="tag">${l.location}</span><span class="pill">${l.type}</span><code>${esc(l.uri)}</code><button class="small" onclick="copyText(${JSON.stringify(l.uri)})">Copy</button></div>`).join('');
+  $('c-sub').textContent = location.origin + u.subscription_path;
+  $('m-config').classList.add('show');
+}
+function openPwd() { $('m-pwd').classList.add('show'); }
+async function savePwd() { const j = await api('/api/admin/password', { current: $('p-cur').value, new: $('p-new').value }); if (j.ok) { closeModal('m-pwd'); toast('password changed'); } else toast(j.error, true); }
+load();
+setInterval(load, 15000);
+"""
+
+
+# ---- panel CLI + systemd ----
+
+
+def panel_service_unit(pp: PanelPaths, host: str, port: int) -> str:
+    return "\n".join([
+        "[Unit]",
+        "Description=Dorgate Web Panel",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"ExecStart={sys.executable} {Path(__file__).resolve()} panel serve --host {host} --port {port}",
+        "Restart=on-failure",
+        "RestartSec=3",
+        "Environment=PYTHONUNBUFFERED=1",
+        f"Environment=DORGATE_PANEL_DIR={pp.state_dir}",
+        f"Environment=DORGATE_3PROXY_BIN={pp.proxy_bin}",
+        f"Environment=DORGATE_PUBLIC_HOST={pp.public_host}",
+        f"Environment=DORGATE_SERVER_IP={pp.server_ip}",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
+
+
+def command_panel_serve(pp: PanelPaths, host: str, port: int) -> int:
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    panel_http_setup(pp)
+    paths = build_paths()
+    state = panel_load(pp)
+    if not state.get("admin_password_hash"):
+        print_warning("No admin password set yet — open the panel in a browser to set one on first login.")
+    # Ensure 3proxy is running if there are users, so a reboot restores configs.
+    if state["users"] and pp.proxy_bin.exists():
+        panel_3proxy_kill_orphans(pp)
+        ok, message = panel_apply(pp, paths)
+        if not ok:
+            print_warning(message)
+    server = ThreadingHTTPServer((host, port), PanelRequestHandler)
+    print(f"Dorgate panel listening on http://{host}:{port} (state {pp.state_dir})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+    return 0
+
+
+def command_panel_setup(
+    pp: PanelPaths,
+    host: str,
+    port: int,
+    domain: str | None,
+    server_ip: str | None,
+    install_3proxy: bool,
+) -> int:
+    """Install 3proxy if asked, create the systemd service, and start it."""
+    require_root("panel setup")
+    if install_3proxy and not pp.proxy_bin.exists():
+        if shutil.which("apt-get"):
+            print("Installing 3proxy...", flush=True)
+            subprocess.run(["apt-get", "update", "-qq"], check=False)
+            rc = subprocess.run(["apt-get", "install", "-y", "-qq", "3proxy"]).returncode
+            if rc != 0 or not pp.proxy_bin.exists():
+                # Fall back to the upstream .deb release (Ubuntu's repo may not carry it).
+                url = "https://github.com/3proxy/3proxy/releases/download/1.0.6/3proxy-1.0.6.x86_64.deb"
+                deb = Path("/tmp/dorgate-3proxy.deb")
+                print(f"Downloading 3proxy from {url}...", flush=True)
+                subprocess.run(["curl", "-fsSL", "-o", str(deb), url], check=True)
+                subprocess.run(["dpkg", "-i", str(deb)], check=True)
+                deb.unlink(missing_ok=True)
+                # Upstream .deb installs to /bin/3proxy
+                if not pp.proxy_bin.exists() and Path("/bin/3proxy").exists():
+                    pp.proxy_bin.symlink_to("/bin/3proxy")
+        else:
+            print_warning("Automatic 3proxy install only supports apt-get (Ubuntu/Debian).")
+    if not pp.proxy_bin.exists():
+        raise SystemExit(f"3proxy not found at {pp.proxy_bin}. Install it or pass DORGATE_3PROXY_BIN.")
+
+    pp.state_dir.mkdir(parents=True, exist_ok=True)
+    # Persist host/ip into the state dir so restarts remember them.
+    env_file = pp.state_dir / "panel.env"
+    lines = [
+        f"DORGATE_PANEL_DIR={pp.state_dir}",
+        f"DORGATE_3PROXY_BIN={pp.proxy_bin}",
+        f"DORGATE_PUBLIC_HOST={domain or pp.public_host}",
+        f"DORGATE_SERVER_IP={server_ip or pp.server_ip}",
+    ]
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    unit_path = Path(f"/etc/systemd/system/{PANEL_SERVICE_NAME}")
+    unit_path.write_text(panel_service_unit(pp, host, port), encoding="utf-8")
+    if systemd_available():
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", PANEL_SERVICE_NAME)
+    print(f"Panel service installed: {unit_path}")
+    print(f"Open: http://{domain or server_ip or host}:{port}/")
+    return 0
+
+
+def command_panel_stop() -> int:
+    require_root("stopping the panel")
+    pp = panel_paths()
+    panel_3proxy_stop(pp)
+    if systemd_available():
+        systemctl("disable", "--now", PANEL_SERVICE_NAME)
+    return 0
+
+
+def command_panel_status(pp: PanelPaths) -> int:
+    state = panel_load(pp)
+    pid = panel_3proxy_running(pp)
+    active = sum(1 for u in state["users"] if panel_user_active(u))
+    print(Color.bold(Color.cyan("Dorgate Panel")))
+    print(f"  Users:     {len(state['users'])} total, {active} active")
+    print(f"  Proxy:     {'running (PID ' + str(pid) + ')' if pid else 'stopped'}")
+    print(f"  Host:      {panel_server_host(pp) or '(set DORGATE_PUBLIC_HOST or DORGATE_SERVER_IP)'}")
+    print(f"  Ports:     SOCKS {pp.socks_port}-{pp.socks_port + PANEL_PORT_SPAN - 1}, HTTP {pp.http_port}-{pp.http_port + PANEL_PORT_SPAN - 1}")
+    if systemd_available():
+        rc = subprocess.run(["systemctl", "is-active", PANEL_SERVICE_NAME], capture_output=True, text=True)
+        print(f"  Service:   {rc.stdout.strip() or 'unknown'}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     paths = build_paths()
     parser = build_parser()
@@ -3394,6 +4857,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return command_firewall(paths)
         if args.command == "locations":
             return command_locations(paths)
+        if args.command == "panel":
+            pp = panel_paths()
+            if args.panel_command == "serve":
+                return command_panel_serve(pp, args.host, args.port)
+            if args.panel_command == "setup":
+                return command_panel_setup(pp, args.host, args.port, args.domain, args.server_ip, not args.no_install)
+            if args.panel_command == "stop":
+                return command_panel_stop()
+            return command_panel_status(pp)
     except BrokenPipeError:
         return 0
     except KeyboardInterrupt:

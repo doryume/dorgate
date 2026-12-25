@@ -48,6 +48,9 @@ Type `kt` and drive everything with single keypresses — status, logs, ports, t
 ### 🔌 JSON HTTP API
 Everything the panel does is available over a token-protected API. Script it, dashboard it, automate it.
 
+### 🌐 Web panel for users
+`kt panel setup` and share links like `socks5://user:pass@host:port` — per-user, per-country, with quotas and a subscription URL (x-ui style).
+
 </td>
 <td width="50%" valign="top">
 
@@ -120,6 +123,7 @@ Each location is its own `psiphon-tunnel-core` process, listening on a **local**
 - [Ping & speed tests](#-ping--speed-tests)
 - [Start on boot](#-start-on-boot-autostart)
 - [Memory saver: idle watcher](#-memory-saver-idle-watcher)
+- [Web panel: user configs & subscription](#-web-panel-user-configs--subscription)
 
 </details>
 
@@ -192,7 +196,7 @@ The installer does everything for you:
 Verify it worked:
 
 ```bash
-kt version      # → Dorgate 1.0.2
+kt version      # → Dorgate 1.1.0
 kt doctor       # → green OK lines
 ```
 
@@ -617,6 +621,74 @@ You can also update from the panel (`u) Update Dorgate`) or by re-running the on
 
 ---
 
+## 🌐 Web panel: user configs & subscription
+
+Dorgate ships a small **web panel** (like x-ui) for handing out proxy configs: you create users in the browser, and each user gets their own username/password and **one SOCKS5 + one HTTP link per country** — the country is baked into the port, so a link always exits in the country its name says.
+
+```
+socks5://ali:sHh7K2m9Qx4wNp1z@example.com:10123#Dorgate%20US%20SOCKS5
+```
+
+**How it works:** the panel puts a `3proxy` gateway in front of your running tunnels. Each (user, country) pair listens on its own port with username/password auth and chains into that country's Psiphon tunnel. Psiphon itself has no auth, so this is what turns "one shared tunnel" into "many users, each with a private config" — with per-user traffic counters and optional quota/expiry.
+
+### 📥 Set it up (one command)
+
+```bash
+sudo kt panel setup --domain panel.example.com        # or --server-ip 1.2.3.4
+```
+
+That installs `3proxy` (apt, or the official 1.0.6 .deb as fallback), writes the systemd service, and starts the panel on port `2098`. Then open `http://<server>:2098/`, set the admin password on first visit, add your first user, and hand them their links.
+
+<details>
+<summary><b>More ways to run it</b></summary>
+
+```bash
+sudo kt panel status        # users, gateway PID, service state
+sudo kt panel stop          # stop the panel service and the gateway
+sudo dorgate panel serve --host 127.0.0.1 --port 2098   # foreground, no systemd
+```
+
+Run it behind nginx + TLS if the panel faces the internet directly; the panel itself speaks plain HTTP with an HMAC-signed session cookie (12 h) and a PBKDF2-hashed admin password.
+
+</details>
+
+<details>
+<summary><b>What the panel gives each user</b></summary>
+
+- **One SOCKS5 + one HTTP link per country** — copy-paste into any client, or scan/use as subscription
+- **Subscription URL** per user (base64, client-app friendly): the user adds one URL, gets every link, and updates on refresh
+- **Per-user traffic counter** parsed from the gateway log, shown in MB/GB
+- **Optional quota (GB) and expiry (days)** — the user's links stop working when either is hit
+- **Enable/disable with one click**, password reset, usage reset — all without touching the tunnels
+- Users you disable or delete lose access within seconds; tunnels and other users are untouched
+
+</details>
+
+<details>
+<summary><b>Ports, files & environment</b></summary>
+
+```text
+Panel:          http://0.0.0.0:2098 (change with --port / DORGATE_PANEL_PORT)
+User links:     SOCKS ports 10000-14999, HTTP ports 15000-19999
+Gateway config: /var/lib/dorgate-panel/3proxy.cfg (generated, 0600)
+Gateway log:    /var/lib/dorgate-panel/logs/ (30-day rotation, per-user bytes)
+```
+
+```bash
+DORGATE_PANEL_DIR=/var/lib/dorgate-panel   # panel state + gateway files
+DORGATE_PANEL_HOST=0.0.0.0                 # panel bind address
+DORGATE_PANEL_PORT=2098                    # panel port
+DORGATE_PUBLIC_HOST=panel.example.com      # host in user links (or --domain)
+DORGATE_SERVER_IP=1.2.3.4                  # fallback for links (or --server-ip)
+DORGATE_3PROXY_BIN=/usr/bin/3proxy         # gateway binary path
+```
+
+Changing the user list, quotas or passwords regenerates the gateway config and restarts `3proxy` (its SIGHUP can't open/close listeners, so a restart is the only honest way). Existing client connections drop and reconnect within seconds.
+
+</details>
+
+---
+
 ## 🗑️ Uninstall
 
 ```bash
@@ -674,6 +746,12 @@ DORGATE_RUN_DIR=/path/to/run
 DORGATE_SERVICE_PATH=/etc/systemd/system/dorgate.service
 DORGATE_API_SERVICE_PATH=/etc/systemd/system/dorgate-api.service
 DORGATE_API_TOKEN_FILE=/etc/psiphon/api-token
+DORGATE_PANEL_DIR=/var/lib/dorgate-panel
+DORGATE_PANEL_HOST=0.0.0.0
+DORGATE_PANEL_PORT=2098
+DORGATE_PUBLIC_HOST=panel.example.com
+DORGATE_SERVER_IP=1.2.3.4
+DORGATE_3PROXY_BIN=/usr/bin/3proxy
 ```
 
 </details>
@@ -823,6 +901,7 @@ Please **do not** open a public issue for anything you believe is exploitable, a
 - Clean uninstall (with optional purge)
 - Optional `systemd` autostart
 - **JSON HTTP API** with token auth for programmatic control
+- **Web panel** (`kt panel`) — per-user proxy links, subscription URLs, quotas and traffic stats (x-ui style)
 - **No Python package dependencies**
 
 ---
