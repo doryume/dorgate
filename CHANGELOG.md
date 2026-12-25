@@ -6,6 +6,27 @@ All notable changes to **Dorgate** are documented in this file.
 
 ---
 
+## [1.0.1] — 2026-12-25
+
+### Fixed
+
+- **Idle watcher port race on wake**: a poll cycle landing in the gap between
+  the stub listener releasing its ports and the tunnel binding them could
+  rebind a fresh stub under the starting tunnel. The handoff counter is now
+  incremented *before* releasing the stubs, and `bind_stub()` refuses while a
+  handoff is pending.
+
+### Changed
+
+- **Cold-start timing documented** (`README.md` / `README.fa.md`): the note
+  now reflects real E2E measurements (60-90 s for a cold Psiphon handshake,
+  not 1-2 s) and clarifies that the first connection is held open and spliced
+  through once ready, while clients with short timeouts should retry.
+- Offline test suite expanded to **38 checks** (30 integration + 8 unit),
+  including a regression test for the wake-time port race.
+
+---
+
 ## [1.0.0] — 2026-12-20
 
 First standalone release of **Dorgate**, a fork of

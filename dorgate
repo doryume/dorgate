@@ -31,7 +31,7 @@ from typing import Sequence
 from urllib.parse import parse_qs, urlparse
 
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 APP_NAME = "dorgate"
 SHORT_NAME = "kt"
 SERVICE_NAME = "dorgate.service"
@@ -2214,7 +2214,11 @@ class IdleWatcher:
 
         A port held by the tunnel itself or another process is skipped; the
         poll loop retries later. Returns True when at least one port is bound.
+        Never binds while a handoff is bringing this location's tunnel up:
+        the tunnel needs its ports, and the stub would race it for them.
         """
+        if self.activity.pending(location.code):
+            return False
         with self._lock:
             if location.code in self._stub_sockets:
                 return True
@@ -2247,8 +2251,10 @@ class IdleWatcher:
                 continue
             except OSError:
                 return  # the socket was closed by the watcher
-            # Free every port for the tunnel, then hand this client off. The
-            # poll loop rebinds fresh stubs once the location goes idle again.
+            # Mark the handoff first, then free every port for the tunnel and
+            # hand this client off. The poll loop rebinds fresh stubs once the
+            # location goes idle again; it skips us meanwhile because pending is set.
+            self.activity.begin_handoff(location.code)
             self._release_listeners(location.code)
             idle_state_update(self.paths, location.code, standby=False)
             threading.Thread(target=self._handoff, args=(location, client, port), daemon=True).start()
@@ -2277,7 +2283,9 @@ class IdleWatcher:
     # ---- handoff ----
 
     def _handoff(self, location: Location, client: socket.socket, port: int) -> None:
-        self.activity.begin_handoff(location.code)
+        # The caller (accept loop) already counted this handoff in
+        # activity.pending before freeing the stub ports, so the poll loop
+        # cannot rebind them under the tunnel; end_handoff below pairs with it.
         try:
             started, _ = start_location(self.paths, location)
             if started:
@@ -2442,6 +2450,10 @@ class IdleWatcher:
             if not running:
                 if self.activity.pending(code) == 0:
                     self.bind_stub(location)
+                else:
+                    # A handoff is mid-flight: the stubs are already released
+                    # for the tunnel, make sure none linger from an earlier cycle.
+                    self._release_listeners(code)
                 continue
             if self.activity.pending(code):
                 continue  # a handoff is still bringing the tunnel up

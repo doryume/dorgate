@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="dorgate"
 SHORT_NAME="kt"
-VERSION="1.0.0"
+VERSION="1.0.1"
 GITHUB_REPO="${DORGATE_GITHUB_REPO:-doryume/dorgate}"
 GITHUB_REF="${DORGATE_GITHUB_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_REF}"
