@@ -31,7 +31,7 @@ from typing import Sequence
 from urllib.parse import parse_qs, urlparse
 
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 APP_NAME = "dorgate"
 SHORT_NAME = "kt"
 SERVICE_NAME = "dorgate.service"
@@ -58,7 +58,7 @@ IDLE_STANDBY_DIRNAME = "idle-standby"
 DEFAULT_AUTO_IDLE_MINUTES = 30
 DEFAULT_IDLE_POLL_SECONDS = 30.0
 IDLE_POLL_SECONDS_MIN = 2.0
-IDLE_STARTUP_TIMEOUT_SECONDS = 60.0
+IDLE_STARTUP_TIMEOUT_SECONDS = 150.0  # cold Psiphon handshake measured at 60-90 s
 IDLE_SPLICE_CHUNK = 65536
 IDLE_STANDBY_BACKLOG = 8
 
@@ -172,12 +172,12 @@ class Color:
         return cls.paint(text, "1")
 
 
-def print_error(message: str) -> None:
-    print(f"{Color.red('error:')} {message}", file=sys.stderr)
+def print_error(message: str, flush: bool = False) -> None:
+    print(f"{Color.red('error:')} {message}", file=sys.stderr, flush=flush)
 
 
-def print_warning(message: str) -> None:
-    print(f"{Color.yellow('warning:')} {message}")
+def print_warning(message: str, flush: bool = False) -> None:
+    print(f"{Color.yellow('warning:')} {message}", flush=flush)
 
 
 def require_root(action: str) -> None:
@@ -812,6 +812,23 @@ def port_bind_status(port: int) -> str:
         finally:
             sock.close()
     return "free"
+
+
+def _port_truly_free(port: int) -> bool:
+    """Bind test the way the tunnel does it: no SO_REUSEADDR.
+
+    port_bind_status() sets SO_REUSEADDR, which Linux lets bind over a listener
+    that is still closing; the Go tunnel does not, so it would still fail.
+    """
+    for host in ("127.0.0.1", "0.0.0.0"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+        finally:
+            sock.close()
+    return True
 
 
 def firewall_recommendations(ports: Sequence[tuple[str, str, int]]) -> list[str]:
@@ -2206,6 +2223,13 @@ class IdleWatcher:
         self._stub_sockets: dict[str, list[socket.socket]] = {}
         self._lock = threading.Lock()
         self._control_sock: socket.socket | None = None
+        self._log_lock = threading.Lock()
+
+    def say(self, message: str, error: bool = False) -> None:
+        """One watcher log line; serialized on one stream so lines never interleave."""
+        prefix = "error: watcher:" if error else "watcher:"
+        with self._log_lock:
+            print(f"{prefix} {message}", flush=True)
 
     # ---- stub listeners ----
 
@@ -2255,19 +2279,40 @@ class IdleWatcher:
             # hand this client off. The poll loop rebinds fresh stubs once the
             # location goes idle again; it skips us meanwhile because pending is set.
             self.activity.begin_handoff(location.code)
-            self._release_listeners(location.code)
+            self._release_listeners(location.code, wait=True)
             idle_state_update(self.paths, location.code, standby=False)
             threading.Thread(target=self._handoff, args=(location, client, port), daemon=True).start()
             return
 
-    def _release_listeners(self, code: str) -> None:
+    def _release_listeners(self, code: str, wait: bool = False) -> None:
+        """Close this location's stub listeners; with wait, block until their
+        ports are really free.
+
+        A listener closed while another thread sits in accept() keeps its port
+        until that accept returns (up to the 0.5 s accept timeout). The tunnel
+        binds its ports within milliseconds of starting, so without the wait it
+        races the closing stub and dies with HttpProxyPortInUse.
+        """
         with self._lock:
             socks = self._stub_sockets.pop(code, [])
+        ports: list[int] = []
         for sock in socks:
+            try:
+                ports.append(sock.getsockname()[1])
+                # shutdown() wakes a blocked accept() at once; close() alone
+                # does not, and the port stays busy until accept returns.
+                sock.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
                 pass
+        if wait:
+            deadline = time.monotonic() + 3.0
+            for port in ports:
+                while time.monotonic() < deadline and not _port_truly_free(port):
+                    time.sleep(0.02)
 
     def close_listeners(self) -> None:
         with self._lock:
@@ -2289,13 +2334,18 @@ class IdleWatcher:
         try:
             started, _ = start_location(self.paths, location)
             if started:
-                print(f"watcher: {location.code}: tunnel started for an incoming connection")
-            upstream = self._wait_for_port(port)
+                self.say(f"{location.code}: tunnel started for an incoming connection")
+            upstream = self._wait_for_port(location, port)
             if upstream is None:
-                print_warning(
-                    f"watcher: {location.code}: tunnel did not open port {port} within "
-                    f"{IDLE_STARTUP_TIMEOUT_SECONDS:.0f}s; client dropped"
-                )
+                if running_pids(self.paths, location):
+                    self.say(
+                        f"{location.code}: tunnel did not open port {port} within "
+                        f"{IDLE_STARTUP_TIMEOUT_SECONDS:.0f}s; client dropped"
+                    )
+                else:
+                    # The tunnel died while starting (a port clash, a bad
+                    # config): report that, not a timeout that never happened.
+                    self.say(f"{location.code}: tunnel exited before opening port {port}; client dropped", error=True)
                 return
             ready_at = time.time()
             self._observed_ready[location.code] = ready_at
@@ -2306,7 +2356,7 @@ class IdleWatcher:
             self.activity.touch(location.code)
             idle_splice(location.code, client, upstream, self.activity)
         except SystemExit as exc:
-            print_error(f"watcher: {location.code}: {exc}")
+            self.say(str(exc), error=True)
         finally:
             try:
                 client.close()
@@ -2314,14 +2364,59 @@ class IdleWatcher:
                 pass
             self.activity.end_handoff(location.code)
 
-    def _wait_for_port(self, port: int) -> socket.socket | None:
+    def _wait_for_port(self, location: Location, port: int) -> socket.socket | None:
+        """Wait until the tunnel really carries traffic, then connect to port.
+
+        The engine binds its local ports within milliseconds, but until the
+        upstream handshake finishes it closes every proxied connection. A
+        client spliced through too early is dropped, so probe the SOCKS port
+        with a real SOCKS5 greeting (HTTP proxies get the same upstream) and
+        only then hand back a fresh connection to `port`.
+        Returns None if the tunnel died or the startup timeout passed.
+        """
         deadline = time.monotonic() + IDLE_STARTUP_TIMEOUT_SECONDS
+        socks_port = int(location.socks_port) if str(location.socks_port).isdigit() else port
         while time.monotonic() < deadline and not self.stop_event.is_set():
+            if not running_pids(self.paths, location):
+                # The tunnel died while starting (a port clash, a bad config):
+                # say so instead of making the client wait out the timeout.
+                return None
+            if not self._socks_greeting_ok(socks_port):
+                time.sleep(0.5)
+                continue
             try:
                 return socket.create_connection(("127.0.0.1", port), timeout=1.0)
             except OSError:
                 time.sleep(0.3)
         return None
+
+    @staticmethod
+    def _socks_greeting_ok(port: int) -> bool:
+        """True once the tunnel's SOCKS proxy answers a CONNECT request.
+
+        The engine accepts the SOCKS5 greeting as soon as its port is bound,
+        even before the upstream tunnel exists, and then drops the CONNECT.
+        A real CONNECT reply (any reply code) therefore means the tunnel is up.
+        """
+        host = b"www.gstatic.com"
+        request = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + (443).to_bytes(2, "big")
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+        except OSError:
+            return False
+        with s:
+            s.settimeout(5.0)
+            try:
+                s.sendall(b"\x05\x01\x00")
+                if s.recv(2) != b"\x05\x00":
+                    return False
+                s.sendall(request)
+                reply = s.recv(10)
+                # Before the upstream tunnel is up the engine still answers
+                # CONNECT, with a failure code; only "granted" counts.
+                return len(reply) >= 2 and reply[0] == 0x05 and reply[1] == 0x00
+            except OSError:
+                return False
 
     # ---- control socket ----
 
@@ -2390,7 +2485,14 @@ class IdleWatcher:
     # ---- main loop ----
 
     def run(self) -> None:
-        print(f"watcher: idle timeout {self.minutes}m, poll every {self.poll:.0f}s")
+        # Under systemd or nohup stdout is a file: without this, every watcher
+        # line sits in the buffer until the process exits.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
+            except (AttributeError, ValueError):
+                pass
+        self.say(f"idle timeout {self.minutes}m, poll every {self.poll:.0f}s")
         signal.signal(signal.SIGTERM, self._request_stop)
         signal.signal(signal.SIGINT, self._request_stop)
         self.open_control()
@@ -2400,7 +2502,7 @@ class IdleWatcher:
         finally:
             self.close_listeners()
             self.close_control()
-            print("watcher: stopped; running tunnels were left untouched")
+            self.say("stopped; running tunnels were left untouched")
 
     def _request_stop(self, signum: int, frame: object) -> None:
         self.stop_event.set()
@@ -2443,9 +2545,9 @@ class IdleWatcher:
                 if not running:
                     try:
                         start_location(self.paths, location)
-                        print("watcher: AUTO: tunnel started")
+                        self.say("AUTO: tunnel started")
                     except SystemExit as exc:
-                        print_error(f"watcher: AUTO: {exc}")
+                        self.say(f"AUTO: {exc}", error=True)
                 continue
             if not running:
                 if self.activity.pending(code) == 0:
@@ -2470,7 +2572,7 @@ class IdleWatcher:
             if stopped:
                 self._observed_ready.pop(code, None)
                 idle_state_update(self.paths, code, idled_out_at=now)
-                print(f"watcher: {code}: quiet for {quiet_for / 60:.0f}m, tunnel stopped")
+                self.say(f"{code}: quiet for {quiet_for / 60:.0f}m, tunnel stopped")
                 self.bind_stub(location)
 
 

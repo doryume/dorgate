@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="dorgate"
 SHORT_NAME="kt"
-VERSION="1.0.1"
+VERSION="1.0.2"
 GITHUB_REPO="${DORGATE_GITHUB_REPO:-doryume/dorgate}"
 GITHUB_REF="${DORGATE_GITHUB_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_REF}"
@@ -350,7 +350,7 @@ pin_manager_shebang() {
 }
 
 # `sudo` on RHEL-family distros uses a secure_path without /usr/local/bin
-# (/sbin:/bin:/usr/sbin:/usr/bin), so the documented `sudo xp ...` commands
+# (/sbin:/bin:/usr/sbin:/usr/bin), so the documented `sudo kt ...` commands
 # would not find the manager there. Aliases in /usr/bin fix that on every
 # distribution without moving the install out of /usr/local/bin.
 install_sudo_aliases() {
@@ -592,10 +592,10 @@ Run:
 
 Useful commands:
   dorgate doctor
-  xp locations
+  kt locations
   dorgate locations
   sudo dorgate start AUTO
-  sudo xp start AUTO
+  sudo kt start AUTO
   sudo dorgate start all
   sudo dorgate update
   sudo dorgate uninstall

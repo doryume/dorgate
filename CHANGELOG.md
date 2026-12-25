@@ -6,6 +6,44 @@ All notable changes to **Dorgate** are documented in this file.
 
 ---
 
+## [1.0.2] — 2026-12-25
+
+Three bugs the real Psiphon engine exposed on a real server; the fake engine
+used by the offline tests had hidden all of them.
+
+### Fixed
+
+- **Waking a sleeping location killed its own tunnel.** A stub listener's port
+  stays busy until its accept thread returns (up to 0.5 s), while the engine
+  binds both of its ports within a millisecond of starting. The result was
+  `HttpProxyPortInUse` / `SocksProxyPortInUse` and a tunnel that died on
+  every wake. The stub is now shut down with `shutdown()`, which wakes the
+  accept at once, and the watcher confirms both ports are really free before
+  it starts the tunnel.
+- **The held client connection was dropped.** The splice began as soon as the
+  local port was bound, but the engine answers a SOCKS `CONNECT` with a
+  failure code until its upstream tunnel is up, so the first client got an
+  empty reply. The watcher now probes the SOCKS port with a real `CONNECT`
+  and splices only once it is granted. Verified on the real engine: a client
+  holding a SOCKS5 connection received `HTTP 204` over that same connection
+  once the handshake finished (about 5 s warm).
+- A tunnel that dies while starting is now reported as such instead of a
+  misleading "did not open port within 150s".
+- Watcher log lines are flushed line by line (they were invisible under
+  systemd/nohup) and serialized, so concurrent handoffs never interleave.
+- Stale `xp` names left in the installer's help text and a comment.
+
+### Changed
+
+- Startup timeout for a wake raised from 60 s to **150 s**: a cold Psiphon
+  handshake measured at 60-90 s could exceed the old limit.
+- The offline test suite's fake engine now behaves like the real one: it
+  binds immediately, dies on a busy port, and rejects `CONNECT` until ready.
+  With either of the two fixes above reverted the suite fails (28/30), so
+  both bugs are now reproducible offline.
+
+---
+
 ## [1.0.1] — 2026-12-25
 
 ### Fixed

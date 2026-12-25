@@ -8,7 +8,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-1.0.1-2ea043?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.2-2ea043?style=for-the-badge)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Linux-systemd-e95420?style=for-the-badge&logo=linux&logoColor=white)](#-quick-start)
 [![Python](https://img.shields.io/badge/python-3.8+-ffd343?style=for-the-badge&logo=python&logoColor=black)](#-requirements)
@@ -192,7 +192,7 @@ The installer does everything for you:
 Verify it worked:
 
 ```bash
-kt version      # → Dorgate 1.0.1
+kt version      # → Dorgate 1.0.2
 kt doctor       # → green OK lines
 ```
 
@@ -487,7 +487,7 @@ sudo dorgate watcher run --auto-idle 15            # foreground, no systemd
 
 </details>
 
-> ⚠️ **Client note (cold start):** the first connection to a sleeping location only *triggers* the wake; it does not get through. The connection is held open while the real tunnel starts, which takes **60-90 seconds** for a cold Psiphon handshake (not 1-2 s: the stub answers instantly, but the tunnel behind it needs about a minute to connect upstream). Clients with short timeouts will see that first request fail, so **clients must retry** (two or three attempts spaced a few seconds apart is enough). The held connection is spliced through as soon as the tunnel is ready, so a patient client needs no retry at all. Keep `AUTO` running and pointed at the same egress region if your clients cannot retry.
+> ⚠️ **Client note (cold start):** the first connection to a sleeping location *wakes* the tunnel and is **held open**; it is spliced through as soon as the tunnel really carries traffic, so a client that simply waits needs no retry. A cold Psiphon handshake takes **about 60-90 seconds** (a warm one, a few seconds; the local ports open within a second, but the engine rejects proxied requests until its upstream tunnel is up, and the watcher waits for exactly that). Clients with a shorter timeout than that will see the first request fail, so **make them retry** (two or three attempts spaced a few seconds apart is enough). The watcher gives up on a held connection after 150 s. Keep `AUTO` running and pointed at the same egress region if your clients cannot retry.
 
 ---
 

@@ -12,7 +12,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-1.0.1-2ea043?style=flat-square)](CHANGELOG.fa.md)
+[![Version](https://img.shields.io/badge/version-1.0.2-2ea043?style=flat-square)](CHANGELOG.fa.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#%EF%B8%8F-قدم-۱--تهیه-یک-سرور)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(بدون%20نیاز%20به%20pip)-ffd343?style=flat-square)](#)
@@ -121,7 +121,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doryume/dorgate/main/install
 </div>
 
 ```bash
-kt version      # باید چاپ کند: Dorgate 1.0.1
+kt version      # باید چاپ کند: Dorgate 1.0.2
 kt doctor       # باید خطوط سبز رنگ OK را نمایش دهد
 ```
 
@@ -428,14 +428,15 @@ sudo dorgate watcher run --auto-idle 15            # اجرای پیش‌زمی�
   مخصوص root زیر run dir، بدون هیچ فضای شبکه‌ای باز).
 - وضعیت از API: `GET /api/watcher`.
 
-**نکتهٔ کلاینت (cold start):** اولین اتصال به لوکیشن خواب فقط *بیدارش* می‌کند؛
-خودش از تونل رد نمی‌شود. اتصال باز نگه داشته می‌شود تا تونل واقعی بالا بیاید
-که برای هندشیک سرد Psiphon **۶۰ تا ۹۰ ثانیه** طول می‌کشد (نه ۱-۲ ثانیه: stub
-فوراً جواب می‌دهد ولی تونل پشتش برای اتصال upstream حدود یک دقیقه لازم
-دارد). کلاینت‌هایی که timeout کوتاه دارند اولین درخواست را fail می‌بینند، پس
-**کلاینت باید retry کند** (دو-سه بار با فاصلهٔ چند ثانیه کافی است). اتصالِ باز
-نگه‌داشته‌شده به‌محض آماده‌شدن تونل از آن رد می‌شود، پس کلاینتِ صبور اصلاً
-retry لازم ندارد. اگر کلاینت‌های شما retry نمی‌کنند، AUTO را روشن نگه دارید.
+**نکتهٔ کلاینت (cold start):** اولین اتصال به لوکیشن خواب تونل را *بیدار می‌کند* و
+**باز نگه داشته می‌شود**؛ به‌محض اینکه تونل واقعاً ترافیک رد می‌کند از همان اتصال
+رد می‌شود، پس کلاینتِ صبور retry لازم ندارد. هندشیک سرد Psiphon **حدود ۶۰ تا ۹۰
+ثانیه** طول می‌کشد (warm چند ثانیه؛ پورت‌های محلی زیر یک ثانیه باز می‌شوند، ولی
+موتور تا وقتی تونل upstream وصل نشود درخواست‌های proxy را رد می‌کند و واچر دقیقاً
+تا همان لحظه صبر می‌کند). کلاینت‌هایی که timeout کوتاه‌تری دارند اولین درخواست را
+fail می‌بینند، پس **retry کنند** (دو-سه بار با فاصلهٔ چند ثانیه کافی است). واچر
+بعد از ۱۵۰ ثانیه اتصالِ منتظر را رها می‌کند. اگر کلاینت‌های شما retry نمی‌کنند، AUTO
+را روشن نگه دارید.
 
 ## 🔌 HTTP API
 
